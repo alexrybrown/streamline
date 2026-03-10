@@ -37,6 +37,11 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
+  rtmp:
+    image: tiangolo/nginx-rtmp:latest
+    ports:
+      - "1935:1935"
+
   grafana:
     image: grafana/grafana:12.4.0
     ports:

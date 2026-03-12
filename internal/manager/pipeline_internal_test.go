@@ -21,6 +21,35 @@ const goroutineStartTimeout = time.Second
 // goroutineStartPoll is the polling interval when waiting for goroutines to start.
 const goroutineStartPoll = 10 * time.Millisecond
 
+// crashingRunner exits immediately with an error, simulating a process crash.
+type crashingRunner struct{}
+
+func (runner *crashingRunner) Run(_ context.Context) error {
+	return errors.New("process crashed")
+}
+
+// testProfile returns a standard encoding profile for pipeline tests.
+func testProfile() *streamlinev1.EncodingProfile {
+	return &streamlinev1.EncodingProfile{
+		Codec: "libx264", Width: 1920, Height: 1080,
+		BitrateKbps: 4000, Framerate: 30, SegmentDurationS: 6,
+	}
+}
+
+// noopSourceFactory returns a sourceFactory that creates a blockingRunner.
+func noopSourceFactory() sourceFactory {
+	return func(_ sourceConfig) (runnable, error) {
+		return &blockingRunner{}, nil
+	}
+}
+
+// noopEncoderFactory returns an encoderFactory that creates a blockingRunner.
+func noopEncoderFactory() encoderFactory {
+	return func(_ encoderConfig) (runnable, error) {
+		return &blockingRunner{}, nil
+	}
+}
+
 // blockingRunner is a test double that blocks until its context is cancelled,
 // recording whether it was started.
 type blockingRunner struct {
@@ -116,19 +145,18 @@ func TestLocalPipeline_StartAndStop(t *testing.T) {
 			}
 
 			pipeline := newLocalPipeline(localPipelineConfig{
-				InputPath:      "/tmp/bbb.mp4",
-				RTMPBaseURL:    "rtmp://localhost:1935/live",
-				PackagerURL:    "http://localhost:8082",
-				KafkaBrokers:   []string{"localhost:9092"},
+				LocalPipelineConfig: LocalPipelineConfig{
+					InputPath:    "/tmp/bbb.mp4",
+					RTMPBaseURL:  "rtmp://localhost:1935/live",
+					PackagerURL:  "http://localhost:8082",
+					KafkaBrokers: []string{"localhost:9092"},
+				},
 				sourceFactory:  sfactory,
 				encoderFactory: efactory,
 			})
 
 			ctx := context.Background()
-			profile := &streamlinev1.EncodingProfile{
-				Codec: "libx264", Width: 1920, Height: 1080,
-				BitrateKbps: 4000, Framerate: 30, SegmentDurationS: 6,
-			}
+			profile := testProfile()
 
 			err := pipeline.Start(ctx, "stream-1", profile)
 
@@ -156,21 +184,16 @@ func TestLocalPipeline_StartDuplicateStream(t *testing.T) {
 	goleak.VerifyNone(t)
 
 	pipeline := newLocalPipeline(localPipelineConfig{
-		InputPath:   "/tmp/bbb.mp4",
-		RTMPBaseURL: "rtmp://localhost:1935/live",
-		sourceFactory: func(_ sourceConfig) (runnable, error) {
-			return &blockingRunner{}, nil
+		LocalPipelineConfig: LocalPipelineConfig{
+			InputPath:   "/tmp/bbb.mp4",
+			RTMPBaseURL: "rtmp://localhost:1935/live",
 		},
-		encoderFactory: func(_ encoderConfig) (runnable, error) {
-			return &blockingRunner{}, nil
-		},
+		sourceFactory:  noopSourceFactory(),
+		encoderFactory: noopEncoderFactory(),
 	})
 
 	ctx := context.Background()
-	profile := &streamlinev1.EncodingProfile{
-		Codec: "libx264", Width: 1920, Height: 1080,
-		BitrateKbps: 4000, Framerate: 30, SegmentDurationS: 6,
-	}
+	profile := testProfile()
 
 	require.NoError(t, pipeline.Start(ctx, "dup-stream", profile))
 
@@ -186,14 +209,13 @@ func TestLocalPipeline_StartDuplicateStream(t *testing.T) {
 func TestLocalPipeline_StopUnknownStream(t *testing.T) {
 	goleak.VerifyNone(t)
 
-	noopFactory := func(_ sourceConfig) (runnable, error) { return &blockingRunner{}, nil }
-	noopEncoderFactory := func(_ encoderConfig) (runnable, error) { return &blockingRunner{}, nil }
-
 	pipeline := newLocalPipeline(localPipelineConfig{
-		InputPath:      "/tmp/bbb.mp4",
-		RTMPBaseURL:    "rtmp://localhost:1935/live",
-		sourceFactory:  noopFactory,
-		encoderFactory: noopEncoderFactory,
+		LocalPipelineConfig: LocalPipelineConfig{
+			InputPath:   "/tmp/bbb.mp4",
+			RTMPBaseURL: "rtmp://localhost:1935/live",
+		},
+		sourceFactory:  noopSourceFactory(),
+		encoderFactory: noopEncoderFactory(),
 	})
 
 	err := pipeline.Stop("nonexistent")
@@ -209,8 +231,10 @@ func TestLocalPipeline_StopOrder(t *testing.T) {
 	encoderRunner := &trackingRunner{tracker: tracker, name: "encoder"}
 
 	pipeline := newLocalPipeline(localPipelineConfig{
-		InputPath:   "/tmp/bbb.mp4",
-		RTMPBaseURL: "rtmp://localhost:1935/live",
+		LocalPipelineConfig: LocalPipelineConfig{
+			InputPath:   "/tmp/bbb.mp4",
+			RTMPBaseURL: "rtmp://localhost:1935/live",
+		},
 		sourceFactory: func(_ sourceConfig) (runnable, error) {
 			return sourceRunner, nil
 		},
@@ -220,10 +244,7 @@ func TestLocalPipeline_StopOrder(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	profile := &streamlinev1.EncodingProfile{
-		Codec: "libx264", Width: 1920, Height: 1080,
-		BitrateKbps: 4000, Framerate: 30, SegmentDurationS: 6,
-	}
+	profile := testProfile()
 
 	require.NoError(t, pipeline.Start(ctx, "stream-order", profile))
 
@@ -239,4 +260,39 @@ func TestLocalPipeline_StopOrder(t *testing.T) {
 	require.Len(t, order, 2)
 	assert.Equal(t, "encoder", order[0], "encoder should stop before source")
 	assert.Equal(t, "source", order[1], "source should stop after encoder")
+}
+
+func TestLocalPipeline_ReaperCleansUpOnCrash(t *testing.T) {
+	goleak.VerifyNone(t)
+
+	pipeline := newLocalPipeline(localPipelineConfig{
+		LocalPipelineConfig: LocalPipelineConfig{
+			InputPath:   "/tmp/bbb.mp4",
+			RTMPBaseURL: "rtmp://localhost:1935/live",
+		},
+		sourceFactory: func(_ sourceConfig) (runnable, error) {
+			return &crashingRunner{}, nil
+		},
+		encoderFactory: func(_ encoderConfig) (runnable, error) {
+			return &crashingRunner{}, nil
+		},
+	})
+
+	ctx := context.Background()
+	profile := testProfile()
+
+	require.NoError(t, pipeline.Start(ctx, "crash-stream", profile))
+
+	// The reaper should clean up the map entry after both goroutines exit.
+	require.Eventually(t, func() bool {
+		pipeline.mu.Lock()
+		defer pipeline.mu.Unlock()
+		_, exists := pipeline.streams["crash-stream"]
+		return !exists
+	}, goroutineStartTimeout, goroutineStartPoll, "reaper should remove stream from map")
+
+	// Stop should return not-found since the reaper already cleaned up.
+	err := pipeline.Stop("crash-stream")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not found")
 }

@@ -444,6 +444,12 @@ func (publisher *spyPublisher) getMessages() []publishedMessage {
 	return result
 }
 
+func (publisher *spyPublisher) clear() {
+	publisher.mu.Lock()
+	defer publisher.mu.Unlock()
+	publisher.messages = nil
+}
+
 func TestService_StartStream_PublishesEvent(t *testing.T) {
 	store := newFakeStore()
 	pipeline := newFakePipeline()
@@ -502,9 +508,7 @@ func TestService_StopStream_PublishesEvent(t *testing.T) {
 	streamID := startResponse.Msg.GetStream().GetId()
 
 	// Clear the start event.
-	pub.mu.Lock()
-	pub.messages = nil
-	pub.mu.Unlock()
+	pub.clear()
 
 	// Stop the stream.
 	_, err = service.StopStream(ctx, connect.NewRequest(&streamlinev1.StopStreamRequest{
@@ -599,13 +603,21 @@ func TestService_StartStream_StoreErrors(t *testing.T) {
 
 func TestService_StopStream_InternalError(t *testing.T) {
 	store := &errorStore{
-		fakeStore:      *newFakeStore(),
-		updateStateErr: errors.New("db timeout"),
+		fakeStore: *newFakeStore(),
 	}
+	// Create a stream so Get succeeds, then set UpdateState to fail.
 	service := manager.NewService(manager.ServiceConfig{Store: store})
+	ctx := context.Background()
+	startResponse, err := service.StartStream(ctx, connect.NewRequest(&streamlinev1.StartStreamRequest{
+		SourceUri: "rtmp://localhost/live/error-test",
+	}))
+	require.NoError(t, err)
+	streamID := startResponse.Msg.GetStream().GetId()
 
-	_, err := service.StopStream(context.Background(), connect.NewRequest(&streamlinev1.StopStreamRequest{
-		StreamId: "some-id",
+	store.updateStateErr = errors.New("db timeout")
+
+	_, err = service.StopStream(ctx, connect.NewRequest(&streamlinev1.StopStreamRequest{
+		StreamId: streamID,
 	}))
 	require.Error(t, err)
 	assert.Equal(t, connect.CodeInternal, connect.CodeOf(err))

@@ -113,12 +113,10 @@ func (service *Service) StartStream(ctx context.Context, request *connect.Reques
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("update stream state: %w", err))
 		}
 
-		// Re-fetch to return the updated state.
-		stream, err = service.store.Get(ctx, stream.GetId())
-		if err != nil {
-			log.Error("failed to get stream after pipeline start", zap.Error(err))
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get stream: %w", err))
-		}
+		// Set state in-memory to avoid a redundant DB read — UpdateState
+		// already persisted the transition.
+		stream.State = streamlinev1.StreamState_STREAM_STATE_ACTIVE
+		stream.UpdatedAt = timestamppb.Now()
 
 		service.publishStateChanged(ctx, stream.GetId(),
 			streamlinev1.StreamState_STREAM_STATE_PROVISIONING,
@@ -143,16 +141,28 @@ func (service *Service) StopStream(ctx context.Context, request *connect.Request
 		}
 	}
 
-	// Capture previous state before transition for the event.
-	previousState := streamlinev1.StreamState_STREAM_STATE_UNSPECIFIED
-	if current, err := service.store.Get(ctx, streamID); err == nil {
-		previousState = current.GetState()
+	// Fetch current state for the event, then transition to STOPPED.
+	current, err := service.store.Get(ctx, streamID)
+	if err != nil {
+		if errors.Is(err, ErrStreamNotFound) {
+			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("stream %s not found", streamID))
+		}
+		log.Error("failed to get stream", zap.Error(err))
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get stream: %w", err))
+	}
+	previousState := current.GetState()
+
+	if err := service.store.UpdateState(ctx, streamID, streamlinev1.StreamState_STREAM_STATE_STOPPED); err != nil {
+		log.Error("failed to update stream state", zap.Error(err))
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("update stream state: %w", err))
 	}
 
-	stream, err := service.updateStateAndGet(ctx, "StopStream", streamID, streamlinev1.StreamState_STREAM_STATE_STOPPED)
-	if err != nil {
-		return nil, err
-	}
+	// Set state in-memory to avoid a redundant DB read.
+	current.State = streamlinev1.StreamState_STREAM_STATE_STOPPED
+	current.UpdatedAt = timestamppb.Now()
+	stream := current
+
+	log.Info("updated stream state", zap.String("streamID", streamID), zap.String("newState", streamlinev1.StreamState_STREAM_STATE_STOPPED.String()))
 
 	service.publishStateChanged(ctx, streamID, previousState, streamlinev1.StreamState_STREAM_STATE_STOPPED)
 

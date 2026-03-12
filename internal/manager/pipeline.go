@@ -92,11 +92,7 @@ type LocalPipelineConfig struct {
 // NewLocalPipeline creates a local pipeline with real source and encoder factories.
 func NewLocalPipeline(cfg LocalPipelineConfig) *localPipeline {
 	return newLocalPipeline(localPipelineConfig{
-		InputPath:    cfg.InputPath,
-		RTMPBaseURL:  cfg.RTMPBaseURL,
-		PackagerURL:  cfg.PackagerURL,
-		KafkaBrokers: cfg.KafkaBrokers,
-		Log:          cfg.Log,
+		LocalPipelineConfig: cfg,
 		sourceFactory: func(sc sourceConfig) (runnable, error) {
 			src, err := source.NewSource(source.Config{
 				InputPath: sc.InputPath,
@@ -136,13 +132,9 @@ func NewLocalPipeline(cfg LocalPipelineConfig) *localPipeline {
 	})
 }
 
-// localPipelineConfig holds dependencies for the local pipeline orchestrator.
+// localPipelineConfig embeds the public config and adds test-injectable factories.
 type localPipelineConfig struct {
-	InputPath    string
-	RTMPBaseURL  string
-	PackagerURL  string
-	KafkaBrokers []string
-	Log          *zap.Logger
+	LocalPipelineConfig
 
 	sourceFactory  sourceFactory
 	encoderFactory encoderFactory
@@ -252,8 +244,11 @@ func (pipeline *localPipeline) Start(ctx context.Context, streamID string, profi
 		return fmt.Errorf("create encoder: %w", err)
 	}
 
-	sourceCtx, sourceCancel := context.WithCancel(ctx)
-	encoderCtx, encoderCancel := context.WithCancel(ctx)
+	// Use background context so goroutines outlive the HTTP request that
+	// triggered Start. Cancellation is driven by Stop() via the stored
+	// cancel functions, not by the caller's context.
+	sourceCtx, sourceCancel := context.WithCancel(context.Background())
+	encoderCtx, encoderCancel := context.WithCancel(context.Background())
 
 	sourceDone := make(chan struct{})
 	encoderDone := make(chan struct{})
@@ -286,8 +281,50 @@ func (pipeline *localPipeline) Start(ctx context.Context, streamID string, profi
 		}
 	}()
 
+	// Launch reaper goroutine: if both goroutines exit without Stop being
+	// called (e.g. crash), cancel the surviving peer and clean up the map
+	// entry and temp directory to prevent resource leaks.
+	go pipeline.reap(streamID, sourceCancel, encoderCancel, sourceDone, encoderDone, tempDir)
+
 	log.Info("pipeline started")
 	return nil
+}
+
+// reap waits for both goroutines to exit. If Stop already removed the stream
+// from the map, this is a no-op. Otherwise it cancels the surviving peer,
+// removes the map entry, and cleans up the temp directory.
+func (pipeline *localPipeline) reap(streamID string, sourceCancel, encoderCancel context.CancelFunc, sourceDone, encoderDone <-chan struct{}, tempDir string) {
+	<-encoderDone
+	<-sourceDone
+
+	pipeline.mu.Lock()
+	_, exists := pipeline.streams[streamID]
+	if exists {
+		delete(pipeline.streams, streamID)
+	}
+	pipeline.mu.Unlock()
+
+	if !exists {
+		return // Stop already cleaned up.
+	}
+
+	log := pipeline.log.With(
+		zap.String("method", "reap"),
+		zap.String("streamID", streamID),
+	)
+
+	// Cancel contexts in case only one goroutine crashed and the other
+	// was still running when it exited.
+	encoderCancel()
+	sourceCancel()
+
+	if tempDir != "" {
+		if err := os.RemoveAll(tempDir); err != nil {
+			log.Warn("failed to remove temp dir", zap.String("tempDir", tempDir), zap.Error(err))
+		}
+	}
+
+	log.Warn("pipeline reaped — goroutines exited without Stop")
 }
 
 // Stop cancels the encoder first (so it stops consuming from RTMP), waits for

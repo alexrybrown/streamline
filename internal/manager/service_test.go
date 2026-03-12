@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	streamlinev1 "github.com/alexrybrown/streamline/gen/go/streamline/v1"
 	"github.com/alexrybrown/streamline/internal/manager"
@@ -258,6 +259,268 @@ func TestService_RestartStream(t *testing.T) {
 			assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_PROVISIONING, response.Msg.GetStream().GetState())
 		})
 	}
+}
+
+// fakePipeline is a test double that records Start/Stop calls.
+type fakePipeline struct {
+	started  map[string]bool
+	stopped  map[string]bool
+	startErr error
+	stopErr  error
+}
+
+var _ manager.Pipeline = (*fakePipeline)(nil)
+
+func newFakePipeline() *fakePipeline {
+	return &fakePipeline{
+		started: make(map[string]bool),
+		stopped: make(map[string]bool),
+	}
+}
+
+func (pipeline *fakePipeline) Start(_ context.Context, streamID string, _ *streamlinev1.EncodingProfile) error {
+	if pipeline.startErr != nil {
+		return pipeline.startErr
+	}
+	pipeline.started[streamID] = true
+	return nil
+}
+
+func (pipeline *fakePipeline) Stop(streamID string) error {
+	if pipeline.stopErr != nil {
+		return pipeline.stopErr
+	}
+	pipeline.stopped[streamID] = true
+	return nil
+}
+
+func TestService_StartStream_Pipeline(t *testing.T) {
+	tests := []struct {
+		name          string
+		startErr      error
+		expectState   streamlinev1.StreamState
+		expectCode    connect.Code
+		expectStarted bool
+	}{
+		{
+			name:          "starts pipeline and transitions to ACTIVE",
+			expectState:   streamlinev1.StreamState_STREAM_STATE_ACTIVE,
+			expectStarted: true,
+		},
+		{
+			name:       "pipeline start failure returns internal error",
+			startErr:   errors.New("ffmpeg not found"),
+			expectCode: connect.CodeInternal,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newFakeStore()
+			pipeline := newFakePipeline()
+			pipeline.startErr = tt.startErr
+
+			service := manager.NewService(manager.ServiceConfig{
+				Store:    store,
+				Pipeline: pipeline,
+			})
+
+			ctx := context.Background()
+			request := connect.NewRequest(&streamlinev1.StartStreamRequest{
+				SourceUri: "rtmp://localhost:1935/live/pipeline-test",
+				EncodingProfile: &streamlinev1.EncodingProfile{
+					Codec:            "libx264",
+					Width:            1920,
+					Height:           1080,
+					BitrateKbps:      4000,
+					Framerate:        30,
+					SegmentDurationS: 6,
+				},
+			})
+
+			response, err := service.StartStream(ctx, request)
+
+			if tt.expectCode != 0 {
+				require.Error(t, err)
+				assert.Equal(t, tt.expectCode, connect.CodeOf(err))
+				return
+			}
+
+			require.NoError(t, err)
+			stream := response.Msg.GetStream()
+			assert.Equal(t, tt.expectState, stream.GetState())
+			assert.True(t, pipeline.started[stream.GetId()], "pipeline.Start should have been called")
+		})
+	}
+}
+
+func TestService_StopStream_Pipeline(t *testing.T) {
+	tests := []struct {
+		name          string
+		stopErr       error
+		expectCode    connect.Code
+		expectStopped bool
+	}{
+		{
+			name:          "stops pipeline and transitions to STOPPED",
+			expectStopped: true,
+		},
+		{
+			name:       "pipeline stop failure returns internal error",
+			stopErr:    errors.New("process already dead"),
+			expectCode: connect.CodeInternal,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newFakeStore()
+			pipeline := newFakePipeline()
+			pipeline.stopErr = tt.stopErr
+
+			service := manager.NewService(manager.ServiceConfig{
+				Store:    store,
+				Pipeline: pipeline,
+			})
+
+			ctx := context.Background()
+
+			// Start a stream first.
+			startResponse, err := service.StartStream(ctx, connect.NewRequest(&streamlinev1.StartStreamRequest{
+				SourceUri: "rtmp://localhost:1935/live/stop-pipeline-test",
+				EncodingProfile: &streamlinev1.EncodingProfile{
+					Codec: "libx264", Width: 1920, Height: 1080,
+					BitrateKbps: 4000, Framerate: 30, SegmentDurationS: 6,
+				},
+			}))
+			require.NoError(t, err)
+			streamID := startResponse.Msg.GetStream().GetId()
+
+			// Stop the stream.
+			response, err := service.StopStream(ctx, connect.NewRequest(&streamlinev1.StopStreamRequest{
+				StreamId: streamID,
+			}))
+
+			if tt.expectCode != 0 {
+				require.Error(t, err)
+				assert.Equal(t, tt.expectCode, connect.CodeOf(err))
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_STOPPED, response.Msg.GetStream().GetState())
+			assert.True(t, pipeline.stopped[streamID], "pipeline.Stop should have been called")
+		})
+	}
+}
+
+// spyPublisher records messages published through it.
+type spyPublisher struct {
+	mu       sync.Mutex
+	messages []publishedMessage
+}
+
+type publishedMessage struct {
+	key   string
+	value []byte
+}
+
+var _ manager.Publisher = (*spyPublisher)(nil)
+
+func (publisher *spyPublisher) Publish(_ context.Context, key string, value []byte) error {
+	publisher.mu.Lock()
+	defer publisher.mu.Unlock()
+	publisher.messages = append(publisher.messages, publishedMessage{key: key, value: value})
+	return nil
+}
+
+func (publisher *spyPublisher) Close() {}
+
+func (publisher *spyPublisher) getMessages() []publishedMessage {
+	publisher.mu.Lock()
+	defer publisher.mu.Unlock()
+	result := make([]publishedMessage, len(publisher.messages))
+	copy(result, publisher.messages)
+	return result
+}
+
+func TestService_StartStream_PublishesEvent(t *testing.T) {
+	store := newFakeStore()
+	pipeline := newFakePipeline()
+	pub := &spyPublisher{}
+
+	service := manager.NewService(manager.ServiceConfig{
+		Store:     store,
+		Pipeline:  pipeline,
+		Publisher: pub,
+	})
+
+	ctx := context.Background()
+	response, err := service.StartStream(ctx, connect.NewRequest(&streamlinev1.StartStreamRequest{
+		SourceUri: "rtmp://localhost:1935/live/event-test",
+		EncodingProfile: &streamlinev1.EncodingProfile{
+			Codec: "libx264", Width: 1920, Height: 1080,
+			BitrateKbps: 4000, Framerate: 30, SegmentDurationS: 6,
+		},
+	}))
+	require.NoError(t, err)
+
+	streamID := response.Msg.GetStream().GetId()
+	messages := pub.getMessages()
+	require.Len(t, messages, 1, "should publish one StreamStateChanged event")
+	assert.Equal(t, streamID, messages[0].key)
+
+	var event streamlinev1.StreamStateChanged
+	require.NoError(t, proto.Unmarshal(messages[0].value, &event))
+	assert.Equal(t, streamID, event.GetStreamId())
+	assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_PROVISIONING, event.GetPreviousState())
+	assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_ACTIVE, event.GetNewState())
+}
+
+func TestService_StopStream_PublishesEvent(t *testing.T) {
+	store := newFakeStore()
+	pipeline := newFakePipeline()
+	pub := &spyPublisher{}
+
+	service := manager.NewService(manager.ServiceConfig{
+		Store:     store,
+		Pipeline:  pipeline,
+		Publisher: pub,
+	})
+
+	ctx := context.Background()
+
+	// Start a stream first.
+	startResponse, err := service.StartStream(ctx, connect.NewRequest(&streamlinev1.StartStreamRequest{
+		SourceUri: "rtmp://localhost:1935/live/stop-event-test",
+		EncodingProfile: &streamlinev1.EncodingProfile{
+			Codec: "libx264", Width: 1920, Height: 1080,
+			BitrateKbps: 4000, Framerate: 30, SegmentDurationS: 6,
+		},
+	}))
+	require.NoError(t, err)
+	streamID := startResponse.Msg.GetStream().GetId()
+
+	// Clear the start event.
+	pub.mu.Lock()
+	pub.messages = nil
+	pub.mu.Unlock()
+
+	// Stop the stream.
+	_, err = service.StopStream(ctx, connect.NewRequest(&streamlinev1.StopStreamRequest{
+		StreamId: streamID,
+	}))
+	require.NoError(t, err)
+
+	messages := pub.getMessages()
+	require.Len(t, messages, 1, "should publish one StreamStateChanged event on stop")
+	assert.Equal(t, streamID, messages[0].key)
+
+	var event streamlinev1.StreamStateChanged
+	require.NoError(t, proto.Unmarshal(messages[0].value, &event))
+	assert.Equal(t, streamID, event.GetStreamId())
+	assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_ACTIVE, event.GetPreviousState())
+	assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_STOPPED, event.GetNewState())
 }
 
 // errorStore is a test double that returns errors for specified methods,

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/alexrybrown/streamline/gen/go/streamline/v1/streamlinev1connect"
 	"github.com/alexrybrown/streamline/internal/config"
 	"github.com/alexrybrown/streamline/internal/health"
+	streamkafka "github.com/alexrybrown/streamline/internal/kafka"
 	"github.com/alexrybrown/streamline/internal/logging"
 	"github.com/alexrybrown/streamline/internal/manager"
 )
@@ -72,9 +74,33 @@ func main() {
 		Log:      log,
 	})
 
+	kafkaBrokers := strings.Split(cfg.KafkaBrokers, ",")
+
+	// Create Kafka producer for stream state-change events.
+	stateChangeProducer, err := streamkafka.NewProducer(streamkafka.ProducerConfig{
+		Brokers: kafkaBrokers,
+		Topic:   streamkafka.TopicStateChanges,
+		Log:     log,
+	})
+	if err != nil {
+		log.Fatal("failed to create state-change Kafka producer", zap.Error(err))
+	}
+	defer stateChangeProducer.Close()
+
+	// Create local pipeline for source + encoder lifecycle management.
+	pipeline := manager.NewLocalPipeline(manager.LocalPipelineConfig{
+		InputPath:    cfg.InputPath,
+		RTMPBaseURL:  cfg.RTMPBaseURL,
+		PackagerURL:  cfg.PackagerURL,
+		KafkaBrokers: kafkaBrokers,
+		Log:          log,
+	})
+
 	service := manager.NewService(manager.ServiceConfig{
-		Store: store,
-		Log:   log,
+		Store:     store,
+		Pipeline:  pipeline,
+		Publisher: stateChangeProducer,
+		Log:       log,
 	})
 
 	// Build HTTP mux with ConnectRPC handler, gRPC reflection, and health check.

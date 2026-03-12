@@ -7,6 +7,8 @@ import (
 
 	"connectrpc.com/connect"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	streamlinev1 "github.com/alexrybrown/streamline/gen/go/streamline/v1"
 	"github.com/alexrybrown/streamline/gen/go/streamline/v1/streamlinev1connect"
@@ -20,16 +22,26 @@ type streamStore interface {
 	FindBySourceURI(ctx context.Context, sourceURI string) (*streamlinev1.Stream, error)
 }
 
+// publisher abstracts Kafka event publishing.
+type publisher interface {
+	Publish(ctx context.Context, key string, value []byte) error
+	Close()
+}
+
 // ServiceConfig holds the dependencies for creating a Service.
 type ServiceConfig struct {
-	Store streamStore
-	Log   *zap.Logger
+	Store     streamStore
+	Pipeline  pipeline
+	Publisher publisher
+	Log       *zap.Logger
 }
 
 // Service implements the StreamManagerService ConnectRPC handler.
 type Service struct {
-	store streamStore
-	log   *zap.Logger
+	store     streamStore
+	pipeline  pipeline
+	publisher publisher
+	log       *zap.Logger
 }
 
 // Compile-time assertion that Service implements StreamManagerServiceHandler.
@@ -49,8 +61,10 @@ func NewService(cfg ServiceConfig) *Service {
 	log = log.Named("service")
 
 	return &Service{
-		store: cfg.Store,
-		log:   log,
+		store:     cfg.Store,
+		pipeline:  cfg.Pipeline,
+		publisher: cfg.Publisher,
+		log:       log,
 	}
 }
 
@@ -86,17 +100,61 @@ func (service *Service) StartStream(ctx context.Context, request *connect.Reques
 
 	log.Info("created stream", zap.String("streamID", stream.GetId()))
 
+	// Start the pipeline if one is configured (optional for tests without pipeline).
+	if service.pipeline != nil {
+		if err := service.pipeline.Start(ctx, stream.GetId(), request.Msg.GetEncodingProfile()); err != nil {
+			log.Error("failed to start pipeline", zap.Error(err))
+			_ = service.store.UpdateState(ctx, stream.GetId(), streamlinev1.StreamState_STREAM_STATE_FAILED)
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("start pipeline: %w", err))
+		}
+
+		if err := service.store.UpdateState(ctx, stream.GetId(), streamlinev1.StreamState_STREAM_STATE_ACTIVE); err != nil {
+			log.Error("failed to update state to ACTIVE", zap.Error(err))
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("update stream state: %w", err))
+		}
+
+		// Re-fetch to return the updated state.
+		stream, err = service.store.Get(ctx, stream.GetId())
+		if err != nil {
+			log.Error("failed to get stream after pipeline start", zap.Error(err))
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get stream: %w", err))
+		}
+
+		service.publishStateChanged(ctx, stream.GetId(),
+			streamlinev1.StreamState_STREAM_STATE_PROVISIONING,
+			streamlinev1.StreamState_STREAM_STATE_ACTIVE,
+		)
+	}
+
 	return connect.NewResponse(&streamlinev1.StartStreamResponse{
 		Stream: stream,
 	}), nil
 }
 
-// StopStream transitions a stream to the STOPPED state.
+// StopStream stops the pipeline and transitions a stream to the STOPPED state.
 func (service *Service) StopStream(ctx context.Context, request *connect.Request[streamlinev1.StopStreamRequest]) (*connect.Response[streamlinev1.StopStreamResponse], error) {
-	stream, err := service.updateStateAndGet(ctx, "StopStream", request.Msg.GetStreamId(), streamlinev1.StreamState_STREAM_STATE_STOPPED)
+	log := service.log.With(zap.String("method", "StopStream"))
+	streamID := request.Msg.GetStreamId()
+
+	if service.pipeline != nil {
+		if err := service.pipeline.Stop(streamID); err != nil {
+			log.Error("failed to stop pipeline", zap.String("streamID", streamID), zap.Error(err))
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("stop pipeline: %w", err))
+		}
+	}
+
+	// Capture previous state before transition for the event.
+	previousState := streamlinev1.StreamState_STREAM_STATE_UNSPECIFIED
+	if current, err := service.store.Get(ctx, streamID); err == nil {
+		previousState = current.GetState()
+	}
+
+	stream, err := service.updateStateAndGet(ctx, "StopStream", streamID, streamlinev1.StreamState_STREAM_STATE_STOPPED)
 	if err != nil {
 		return nil, err
 	}
+
+	service.publishStateChanged(ctx, streamID, previousState, streamlinev1.StreamState_STREAM_STATE_STOPPED)
 
 	return connect.NewResponse(&streamlinev1.StopStreamResponse{
 		Stream: stream,
@@ -113,6 +171,38 @@ func (service *Service) RestartStream(ctx context.Context, request *connect.Requ
 	return connect.NewResponse(&streamlinev1.RestartStreamResponse{
 		Stream: stream,
 	}), nil
+}
+
+// publishStateChanged publishes a StreamStateChanged event to Kafka. It is
+// best-effort: publish failures are logged but do not fail the RPC.
+func (service *Service) publishStateChanged(ctx context.Context, streamID string, previousState, newState streamlinev1.StreamState) {
+	if service.publisher == nil {
+		return
+	}
+
+	event := &streamlinev1.StreamStateChanged{
+		StreamId:      streamID,
+		PreviousState: previousState,
+		NewState:      newState,
+		Timestamp:     timestamppb.Now(),
+	}
+
+	data, err := proto.Marshal(event)
+	if err != nil {
+		service.log.Error("failed to marshal StreamStateChanged event",
+			zap.String("method", "publishStateChanged"),
+			zap.Error(err),
+		)
+		return
+	}
+
+	if err := service.publisher.Publish(ctx, streamID, data); err != nil {
+		service.log.Error("failed to publish StreamStateChanged event",
+			zap.String("method", "publishStateChanged"),
+			zap.String("streamID", streamID),
+			zap.Error(err),
+		)
+	}
 }
 
 // updateStateAndGet transitions a stream to the given state and returns the

@@ -32,6 +32,10 @@ const (
 	// defaultWindowSize is the default number of segments in the sliding window playlist.
 	// 10 segments at 6s each gives a ~60s playback buffer, sufficient for live DVR scrubbing.
 	defaultWindowSize = 10
+
+	// resetConsumerGroupID is the Kafka consumer group for the packager reset consumer.
+	// Ensures all packager instances share offset tracking for state-change events.
+	resetConsumerGroupID = "packager-reset"
 )
 
 func main() {
@@ -43,8 +47,10 @@ func main() {
 	targetDuration := envOrDefaultInt(log, "TARGET_DURATION", defaultTargetDuration)
 	windowSize := envOrDefaultInt(log, "WINDOW_SIZE", defaultWindowSize)
 
+	brokers := strings.Split(cfg.KafkaBrokers, ",")
+
 	producer, err := kafka.NewProducer(kafka.ProducerConfig{
-		Brokers: strings.Split(cfg.KafkaBrokers, ","),
+		Brokers: brokers,
 		Topic:   kafka.TopicSegments,
 		Log:     log,
 	})
@@ -67,6 +73,23 @@ func main() {
 	})
 	defer service.Close()
 
+	resetKafkaConsumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers: brokers,
+		Topic:   kafka.TopicStateChanges,
+		GroupID: resetConsumerGroupID,
+		Log:     log,
+	})
+	if err != nil {
+		log.Fatal("failed to create reset kafka consumer", zap.Error(err))
+	}
+	defer resetKafkaConsumer.Close()
+
+	resetConsumer := packager.NewResetConsumer(packager.ResetConsumerConfig{
+		Reader:   resetKafkaConsumer,
+		Resetter: service,
+		Log:      log,
+	})
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -76,6 +99,12 @@ func main() {
 		<-signals
 		log.Info("shutting down")
 		cancel()
+	}()
+
+	go func() {
+		if err := resetConsumer.Run(ctx); err != nil {
+			log.Error("reset consumer exited with error", zap.Error(err))
+		}
 	}()
 
 	address := ":" + port

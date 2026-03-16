@@ -2,6 +2,7 @@ package manager_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -239,6 +240,115 @@ func TestStore_UpdateState(t *testing.T) {
 			assert.Equal(t, tt.newState, updated.GetState())
 		})
 	}
+}
+
+func TestStore_List(t *testing.T) {
+	skipIfShort(t)
+
+	database := setupMongoDB(t)
+	store := manager.NewStore(manager.StoreConfig{
+		Database: database,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	// Seed five streams with predictable source URIs. ObjectID hex strings sort
+	// lexicographically in insertion order because they embed a timestamp, so
+	// pagination order is deterministic for streams created in the same test.
+	const streamCount = 5
+	seeded := make([]*streamlinev1.Stream, streamCount)
+	for index := range streamCount {
+		created, err := store.Create(ctx, &streamlinev1.Stream{
+			SourceUri: fmt.Sprintf("rtmp://localhost:1935/live/list-test-%d", index),
+		})
+		require.NoError(t, err)
+		seeded[index] = created
+	}
+
+	tests := []struct {
+		name              string
+		pageSize          int32
+		pageToken         string
+		wantCount         int
+		wantNextPageToken bool // true = non-empty next page token expected
+	}{
+		{
+			name:              "first page with default page size returns all streams",
+			pageSize:          0, // triggers default of 20
+			pageToken:         "",
+			wantCount:         streamCount,
+			wantNextPageToken: false,
+		},
+		{
+			name:              "negative page size uses default and returns all streams",
+			pageSize:          -1,
+			pageToken:         "",
+			wantCount:         streamCount,
+			wantNextPageToken: false,
+		},
+		{
+			name:              "single page smaller than total",
+			pageSize:          10,
+			pageToken:         "",
+			wantCount:         streamCount,
+			wantNextPageToken: false,
+		},
+		{
+			name:              "first page of two",
+			pageSize:          3,
+			pageToken:         "",
+			wantCount:         3,
+			wantNextPageToken: true,
+		},
+		{
+			name:              "second page returns remainder",
+			pageSize:          3,
+			pageToken:         seeded[2].GetId(), // cursor after third stream
+			wantCount:         2,
+			wantNextPageToken: false,
+		},
+		{
+			name:              "invalid page token returns empty results",
+			pageSize:          10,
+			pageToken:         "ffffffffffffffffffffffff", // valid hex but after all ObjectIDs
+			wantCount:         0,
+			wantNextPageToken: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			streams, nextPageToken, err := store.List(ctx, tt.pageSize, tt.pageToken)
+
+			require.NoError(t, err)
+			assert.Len(t, streams, tt.wantCount)
+
+			if tt.wantNextPageToken {
+				assert.NotEmpty(t, nextPageToken)
+			} else {
+				assert.Empty(t, nextPageToken)
+			}
+		})
+	}
+}
+
+func TestStore_List_EmptyCollection(t *testing.T) {
+	skipIfShort(t)
+
+	database := setupMongoDB(t)
+	store := manager.NewStore(manager.StoreConfig{
+		Database: database,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	streams, nextPageToken, err := store.List(ctx, 10, "")
+
+	require.NoError(t, err)
+	assert.Empty(t, streams)
+	assert.Empty(t, nextPageToken)
 }
 
 func TestStore_FindBySourceURI(t *testing.T) {

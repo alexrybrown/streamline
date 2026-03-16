@@ -26,6 +26,11 @@ const indexCreationTimeout = 5 * time.Second
 // mongoIndexAscending avoids a magic number in index creation (MongoDB convention: 1 = ascending).
 const mongoIndexAscending = 1
 
+// defaultPageSize is used when the caller passes 0 or a negative page size.
+// Twenty results per page balances response size against round-trip cost for
+// typical dashboard use cases.
+const defaultPageSize = 20
+
 // ErrStreamNotFound is returned when a stream cannot be located by its ID.
 var ErrStreamNotFound = errors.New("stream not found")
 
@@ -215,6 +220,57 @@ func (store *Store) UpdateState(ctx context.Context, streamID string, state stre
 	log.Info("updated stream state", zap.String("newState", state.String()))
 
 	return nil
+}
+
+// List returns a page of streams ordered by _id ascending. pageToken is the
+// _id of the last stream from the previous page; an empty string starts from
+// the beginning. pageSize <= 0 defaults to defaultPageSize. The returned
+// nextPageToken is empty when there are no more results.
+func (store *Store) List(ctx context.Context, pageSize int32, pageToken string) ([]*streamlinev1.Stream, string, error) {
+	log := store.log.With(zap.String("method", "List"))
+
+	if pageSize <= 0 {
+		pageSize = defaultPageSize
+	}
+
+	filter := bson.D{}
+	if pageToken != "" {
+		filter = bson.D{{Key: "_id", Value: bson.D{{Key: "$gt", Value: pageToken}}}}
+	}
+
+	// Fetch one extra document to determine whether a next page exists without
+	// a separate count query.
+	fetchLimit := int64(pageSize) + 1
+
+	findOptions := options.Find().
+		SetSort(bson.D{{Key: "_id", Value: mongoIndexAscending}}).
+		SetLimit(fetchLimit)
+
+	cursor, err := store.collection.Find(ctx, filter, findOptions)
+	if err != nil {
+		return nil, "", fmt.Errorf("list streams: %w", err)
+	}
+	defer func() { _ = cursor.Close(ctx) }()
+
+	var documents []streamDocument
+	if err := cursor.All(ctx, &documents); err != nil {
+		return nil, "", fmt.Errorf("decode streams: %w", err)
+	}
+
+	var nextPageToken string
+	if len(documents) > int(pageSize) {
+		documents = documents[:pageSize]
+		nextPageToken = documents[len(documents)-1].ID
+	}
+
+	streams := make([]*streamlinev1.Stream, len(documents))
+	for index, document := range documents {
+		streams[index] = fromDocument(document)
+	}
+
+	log.Info("listed streams", zap.Int("count", len(streams)), zap.Bool("hasNextPage", nextPageToken != ""))
+
+	return streams, nextPageToken, nil
 }
 
 // FindBySourceURI looks up a stream by its source URI. It returns (nil, nil)

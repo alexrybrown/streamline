@@ -91,6 +91,7 @@ func (pusher *ConnectSegmentPusher) PushSegment(ctx context.Context, streamID st
 				StreamId:        streamID,
 				SequenceNumber:  segment.SequenceNumber,
 				DurationSeconds: durationSeconds,
+				IsInitSegment:   segment.SequenceNumber == InitSegmentSequenceNumber,
 			},
 		},
 	}); err != nil {

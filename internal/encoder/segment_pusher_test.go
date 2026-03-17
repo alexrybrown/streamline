@@ -89,25 +89,40 @@ func TestConnectSegmentPusher_HappyPath(t *testing.T) {
 	const largeSegmentSize = 200 * 1024
 
 	tests := []struct {
-		name           string
-		segmentData    []byte
-		sequenceNumber int64
-		streamID       string
-		duration       float64
+		name            string
+		filename        string
+		segmentData     []byte
+		sequenceNumber  int64
+		streamID        string
+		duration        float64
+		wantInitSegment bool
 	}{
 		{
-			name:           "PushesSegment",
-			segmentData:    []byte("test segment data for push verification"),
-			sequenceNumber: 1,
-			streamID:       "stream-1",
-			duration:       6.0,
+			name:            "PushesSegment",
+			filename:        "segment_00001.m4s",
+			segmentData:     []byte("test segment data for push verification"),
+			sequenceNumber:  1,
+			streamID:        "stream-1",
+			duration:        6.0,
+			wantInitSegment: false,
 		},
 		{
-			name:           "LargeSegment",
-			segmentData:    makeLargeSegmentData(largeSegmentSize),
-			sequenceNumber: 2,
-			streamID:       "stream-1",
-			duration:       6.0,
+			name:            "LargeSegment",
+			filename:        "segment_00002.m4s",
+			segmentData:     makeLargeSegmentData(largeSegmentSize),
+			sequenceNumber:  2,
+			streamID:        "stream-1",
+			duration:        6.0,
+			wantInitSegment: false,
+		},
+		{
+			name:            "InitSegment",
+			filename:        "init.mp4",
+			segmentData:     []byte("ftyp...moov...init segment codec config"),
+			sequenceNumber:  encoder.InitSegmentSequenceNumber,
+			streamID:        "stream-1",
+			duration:        0,
+			wantInitSegment: true,
 		},
 	}
 
@@ -121,7 +136,7 @@ func TestConnectSegmentPusher_HappyPath(t *testing.T) {
 
 			// Create a fake segment file.
 			segmentDir := t.TempDir()
-			segmentPath := filepath.Join(segmentDir, fmt.Sprintf("segment_%05d.m4s", testCase.sequenceNumber))
+			segmentPath := filepath.Join(segmentDir, testCase.filename)
 			if err := os.WriteFile(segmentPath, testCase.segmentData, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -156,6 +171,9 @@ func TestConnectSegmentPusher_HappyPath(t *testing.T) {
 			}
 			if handler.metadata.GetDurationSeconds() != testCase.duration {
 				t.Errorf("duration_seconds: got %f, want %f", handler.metadata.GetDurationSeconds(), testCase.duration)
+			}
+			if handler.metadata.GetIsInitSegment() != testCase.wantInitSegment {
+				t.Errorf("is_init_segment: got %v, want %v", handler.metadata.GetIsInitSegment(), testCase.wantInitSegment)
 			}
 
 			// Verify received data matches the file.

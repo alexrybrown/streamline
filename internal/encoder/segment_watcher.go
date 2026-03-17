@@ -113,6 +113,16 @@ func (w *SegmentWatcher) scan(ctx context.Context, ch chan<- Segment) {
 					zap.Int64("size_bytes", info.Size()))
 			case <-ctx.Done():
 				return
+			case <-time.After(sendTimeout):
+				w.log.Warn("init segment send blocked — consumer may be slow",
+					zap.String("method", "scan"),
+					zap.Duration("blocked_for", sendTimeout),
+				)
+				select {
+				case ch <- segment:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 	}

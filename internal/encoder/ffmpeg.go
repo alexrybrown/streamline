@@ -156,7 +156,7 @@ func (p *FFmpegProcess) buildArgs() []string {
 	args = append(args,
 		"-f", "hls",
 		"-hls_segment_type", "fmp4",
-		"-hls_fmp4_init_filename", "init.mp4",
+		"-hls_fmp4_init_filename", initSegmentFilename,
 		"-hls_time", fmt.Sprintf("%d", p.cfg.SegmentDurationS),
 		"-hls_list_size", fmt.Sprintf("%d", defaultHLSListSize),
 		"-hls_flags", hlsFlags,

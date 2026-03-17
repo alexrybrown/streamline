@@ -11,6 +11,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
+	"go.uber.org/goleak"
 
 	"github.com/alexrybrown/streamline/internal/storage"
 )
@@ -19,11 +20,22 @@ const (
 	testBucket    = "test-bucket"
 	testAccessKey = "minioadmin"
 	testSecretKey = "minioadmin"
+
+	// containerSetupTimeout bounds the overall container creation and startup.
+	// 60s covers image pull + container start on slow CI machines.
+	containerSetupTimeout = 60 * time.Second
+
+	// containerCleanupTimeout bounds container termination to avoid hanging tests.
+	containerCleanupTimeout = 10 * time.Second
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 func setupMinIO(t *testing.T) *storage.S3Store {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), containerSetupTimeout)
 	defer cancel()
 
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
@@ -42,7 +54,11 @@ func setupMinIO(t *testing.T) *storage.S3Store {
 	if err != nil {
 		t.Fatalf("start minio container: %v", err)
 	}
-	t.Cleanup(func() { _ = container.Terminate(context.Background()) })
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), containerCleanupTimeout)
+		defer cleanupCancel()
+		_ = container.Terminate(cleanupCtx)
+	})
 
 	endpoint, err := container.Endpoint(ctx, "")
 	if err != nil {

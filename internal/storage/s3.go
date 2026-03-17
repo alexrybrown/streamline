@@ -71,38 +71,29 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 
 // PutObject writes data to the store at the given key.
 func (store *S3Store) PutObject(ctx context.Context, key string, data io.Reader, size int64) error {
+	log := store.log.With(zap.String("method", "PutObject"), zap.String("key", key))
 	_, err := store.client.PutObject(ctx, store.bucket, key, data, size, minio.PutObjectOptions{})
 	if err != nil {
-		store.log.Error("failed to put object",
-			zap.String("method", "PutObject"),
-			zap.String("key", key),
-			zap.Error(err),
-		)
+		log.Error("failed to put object", zap.Error(err))
 		return fmt.Errorf("storage: put object %q: %w", key, err)
 	}
-	store.log.Debug("object stored",
-		zap.String("method", "PutObject"),
-		zap.String("key", key),
-		zap.Int64("size", size),
-	)
+	log.Debug("object stored", zap.Int64("size", size))
 	return nil
 }
 
 // GetObject retrieves an object by key. The caller must close the returned reader.
 func (store *S3Store) GetObject(ctx context.Context, key string) (io.ReadCloser, error) {
+	log := store.log.With(zap.String("method", "GetObject"), zap.String("key", key))
 	object, err := store.client.GetObject(ctx, store.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		store.log.Error("failed to get object",
-			zap.String("method", "GetObject"),
-			zap.String("key", key),
-			zap.Error(err),
-		)
+		log.Error("failed to get object", zap.Error(err))
 		return nil, fmt.Errorf("storage: get object %q: %w", key, err)
 	}
 	// Stat the object to detect non-existent keys eagerly.
 	// minio GetObject returns a lazy reader that only errors on Read().
 	if _, err := object.Stat(); err != nil {
 		object.Close()
+		log.Error("object not found or inaccessible", zap.Error(err))
 		return nil, fmt.Errorf("storage: get object %q: %w", key, err)
 	}
 	return object, nil

@@ -116,7 +116,7 @@ func TestFFmpegProcess_ProducesSegments(t *testing.T) {
 				t.Fatalf("ffmpeg exited with error: %v", err)
 			}
 		default:
-			matches, _ := filepath.Glob(filepath.Join(outputDir, "*.ts"))
+			matches, _ := filepath.Glob(filepath.Join(outputDir, "*.m4s"))
 			if len(matches) > 0 {
 				cancel()
 				// Wait for FFmpeg to fully exit before t.TempDir() cleanup

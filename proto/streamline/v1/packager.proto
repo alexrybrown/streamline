@@ -20,6 +20,7 @@ message SegmentMetadata {
   string stream_id = 1;
   int64 sequence_number = 2;
   double duration_seconds = 3;
+  bool is_init_segment = 4;
 }
 
 message PushSegmentRequest {

@@ -16,14 +16,14 @@ func TestParseSequenceNumber(t *testing.T) {
 		filename string
 		want     int64
 	}{
-		{"segment_00001.ts", 1},
-		{"segment_00000.ts", 0},
-		{"segment_00042.ts", 42},
-		{"segment_99999.ts", 99999},
-		{"multi_part_00007.ts", 7},
-		{"noseparator.ts", 0},
-		{"segment_abc.ts", 0},
-		{".ts", 0},
+		{"segment_00001.m4s", 1},
+		{"segment_00000.m4s", 0},
+		{"segment_00042.m4s", 42},
+		{"segment_99999.m4s", 99999},
+		{"multi_part_00007.m4s", 7},
+		{"noseparator.m4s", 0},
+		{"segment_abc.m4s", 0},
+		{".m4s", 0},
 	}
 
 	for _, tt := range tests {
@@ -91,13 +91,13 @@ func TestScan_StatError_LogsWarningAndContinues(t *testing.T) {
 
 	// Create a segment file, then remove it after Glob finds it but before Stat.
 	// We simulate this by creating a symlink to a non-existent target.
-	segmentPath := filepath.Join(directory, "segment_00001.ts")
-	if err := os.Symlink("/nonexistent/path/file.ts", segmentPath); err != nil {
+	segmentPath := filepath.Join(directory, "segment_00001.m4s")
+	if err := os.Symlink("/nonexistent/path/file.m4s", segmentPath); err != nil {
 		t.Fatal(err)
 	}
 
 	// Also create a valid segment so we can verify scan continues after the error.
-	validPath := filepath.Join(directory, "segment_00002.ts")
+	validPath := filepath.Join(directory, "segment_00002.m4s")
 	if err := os.WriteFile(validPath, []byte("valid data"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestScan_ContextCancelledDuringSend(t *testing.T) {
 	directory := t.TempDir()
 
 	// Create a segment file
-	segmentPath := filepath.Join(directory, "segment_00001.ts")
+	segmentPath := filepath.Join(directory, "segment_00001.m4s")
 	if err := os.WriteFile(segmentPath, []byte("data"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestScan_ContextCancelledDuringBackpressureFallback(t *testing.T) {
 	directory := t.TempDir()
 
 	// Create a segment file
-	segmentPath := filepath.Join(directory, "segment_00001.ts")
+	segmentPath := filepath.Join(directory, "segment_00001.m4s")
 	if err := os.WriteFile(segmentPath, []byte("data"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -198,5 +198,67 @@ func TestScan_ContextCancelledDuringBackpressureFallback(t *testing.T) {
 	// scan should have returned via the ctx.Done branch in the fallback select.
 	if !watcher.seen[segmentPath] {
 		t.Error("expected segment to be marked as seen")
+	}
+}
+
+func TestScan_DetectsInitSegment(t *testing.T) {
+	directory := t.TempDir()
+
+	// Create init.mp4
+	initPath := filepath.Join(directory, "init.mp4")
+	if err := os.WriteFile(initPath, []byte("init segment data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also create a media segment
+	mediaPath := filepath.Join(directory, "segment_00001.m4s")
+	if err := os.WriteFile(mediaPath, []byte("media data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	watcher := &SegmentWatcher{
+		dir:          directory,
+		pollInterval: defaultPollInterval,
+		log:          zap.NewNop().Named("segment-watcher"),
+		seen:         make(map[string]bool),
+	}
+
+	channel := make(chan Segment, 10)
+	ctx := context.Background()
+
+	watcher.scan(ctx, channel)
+
+	// First emitted should be the init segment
+	select {
+	case segment := <-channel:
+		if segment.SequenceNumber != InitSegmentSequenceNumber {
+			t.Errorf("expected init segment sequence %d, got %d", InitSegmentSequenceNumber, segment.SequenceNumber)
+		}
+		if segment.Path != initPath {
+			t.Errorf("expected path %s, got %s", initPath, segment.Path)
+		}
+	default:
+		t.Fatal("expected init segment to be emitted")
+	}
+
+	// Second should be the media segment
+	select {
+	case segment := <-channel:
+		if segment.SequenceNumber != 1 {
+			t.Errorf("expected sequence 1, got %d", segment.SequenceNumber)
+		}
+	default:
+		t.Fatal("expected media segment to be emitted")
+	}
+
+	// Init segment should be marked as seen — second scan should not re-emit
+	watcher.scan(ctx, channel)
+	select {
+	case segment := <-channel:
+		if segment.SequenceNumber == InitSegmentSequenceNumber {
+			t.Fatal("init segment should not be emitted twice")
+		}
+	default:
+		// Expected — no new segments
 	}
 }

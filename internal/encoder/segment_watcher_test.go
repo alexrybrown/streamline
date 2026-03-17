@@ -28,7 +28,7 @@ func TestSegmentWatcher_DetectsNewSegments(t *testing.T) {
 
 	// Create a segment file
 	content := []byte("fake segment data")
-	segmentPath := filepath.Join(dir, "segment_00001.ts")
+	segmentPath := filepath.Join(dir, "segment_00001.m4s")
 	if err := os.WriteFile(segmentPath, content, 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestSegmentWatcher_IgnoresDuplicates(t *testing.T) {
 	segments := watcher.Watch(ctx)
 
 	// Create the same segment — should only get one notification
-	segmentPath := filepath.Join(dir, "segment_00001.ts")
+	segmentPath := filepath.Join(dir, "segment_00001.m4s")
 	if err := os.WriteFile(segmentPath, []byte("fake segment"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestSegmentWatcher_EmitsInSortedOrder(t *testing.T) {
 	dir := t.TempDir()
 
 	// Create segments out of order
-	for _, name := range []string{"segment_00003.ts", "segment_00001.ts", "segment_00002.ts"} {
+	for _, name := range []string{"segment_00003.m4s", "segment_00001.m4s", "segment_00002.m4s"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +134,7 @@ func TestSegmentWatcher_BackpressureLogsWarning(t *testing.T) {
 	segments := watcher.Watch(ctx)
 
 	// Create a segment but don't read from the channel — triggers backpressure
-	if err := os.WriteFile(filepath.Join(dir, "segment_00001.ts"), []byte("data"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "segment_00001.m4s"), []byte("data"), 0644); err != nil {
 		t.Fatal(err)
 	}
 

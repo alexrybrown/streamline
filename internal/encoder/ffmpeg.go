@@ -123,7 +123,7 @@ func (p *FFmpegProcess) Start(ctx context.Context) error {
 }
 
 func (p *FFmpegProcess) buildArgs() []string {
-	outputPattern := filepath.Join(p.cfg.OutputDir, "segment_%05d.ts")
+	outputPattern := filepath.Join(p.cfg.OutputDir, "segment_%05d.m4s")
 	playlistPath := filepath.Join(p.cfg.OutputDir, "stream.m3u8")
 
 	var args []string
@@ -151,9 +151,12 @@ func (p *FFmpegProcess) buildArgs() []string {
 		args = append(args, "-c:a", p.cfg.AudioCodec)
 	}
 
-	// HLS output
+	// HLS output with CMAF/fMP4 segments.
+	// fMP4 is required for LL-HLS partial segments and enables unified HLS+DASH delivery.
 	args = append(args,
 		"-f", "hls",
+		"-hls_segment_type", "fmp4",
+		"-hls_fmp4_init_filename", "init.mp4",
 		"-hls_time", fmt.Sprintf("%d", p.cfg.SegmentDurationS),
 		"-hls_list_size", fmt.Sprintf("%d", defaultHLSListSize),
 		"-hls_flags", hlsFlags,

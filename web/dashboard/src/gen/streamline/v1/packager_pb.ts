@@ -25,6 +25,11 @@ export class SegmentMetadata extends Message<SegmentMetadata> {
    */
   durationSeconds = 0;
 
+  /**
+   * @generated from field: bool is_init_segment = 4;
+   */
+  isInitSegment = false;
+
   constructor(data?: PartialMessage<SegmentMetadata>) {
     super();
     proto3.util.initPartial(data, this);
@@ -36,6 +41,7 @@ export class SegmentMetadata extends Message<SegmentMetadata> {
     { no: 1, name: "stream_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 2, name: "sequence_number", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
     { no: 3, name: "duration_seconds", kind: "scalar", T: 1 /* ScalarType.DOUBLE */ },
+    { no: 4, name: "is_init_segment", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SegmentMetadata {

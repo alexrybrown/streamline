@@ -75,7 +75,9 @@ func TestBuildArgs(t *testing.T) {
 		{"segment duration", "-hls_time 2"},
 		{"list size", "-hls_list_size 10"},
 		{"HLS flags", "-hls_flags delete_segments+append_list"},
-		{"segment filename pattern", "-hls_segment_filename /tmp/out/segment_%05d.ts"},
+		{"CMAF segment type", "-hls_segment_type fmp4"},
+		{"CMAF init segment filename", "-hls_fmp4_init_filename init.mp4"},
+		{"segment filename pattern", "-hls_segment_filename /tmp/out/segment_%05d.m4s"},
 		{"playlist path", "/tmp/out/stream.m3u8"},
 	}
 

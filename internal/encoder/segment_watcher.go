@@ -23,6 +23,15 @@ const sendTimeout = 200 * time.Millisecond
 // filepath.Glob per tick).
 const defaultPollInterval = 200 * time.Millisecond
 
+// InitSegmentSequenceNumber is the sentinel value used for the CMAF
+// initialization segment (init.mp4). It distinguishes the init segment
+// from media segments, which have non-negative sequence numbers.
+const InitSegmentSequenceNumber int64 = -1
+
+// initSegmentFilename is the name FFmpeg gives to the CMAF initialization
+// segment containing codec configuration (SPS/PPS for H.264).
+const initSegmentFilename = "init.mp4"
+
 // Segment represents a detected HLS segment file.
 type Segment struct {
 	Path           string
@@ -37,7 +46,7 @@ type SegmentWatcherConfig struct {
 	Log          *zap.Logger
 }
 
-// SegmentWatcher monitors a directory for new .ts segment files.
+// SegmentWatcher monitors a directory for new .m4s segment files and the init.mp4 initialization segment.
 type SegmentWatcher struct {
 	dir          string
 	pollInterval time.Duration
@@ -87,7 +96,28 @@ func (w *SegmentWatcher) Watch(ctx context.Context) <-chan Segment {
 }
 
 func (w *SegmentWatcher) scan(ctx context.Context, ch chan<- Segment) {
-	matches, _ := filepath.Glob(filepath.Join(w.dir, "segment_*.ts"))
+	// Check for the CMAF initialization segment (emitted once by FFmpeg).
+	initPath := filepath.Join(w.dir, initSegmentFilename)
+	if !w.seen[initPath] {
+		if info, err := os.Stat(initPath); err == nil {
+			w.seen[initPath] = true
+			segment := Segment{
+				Path:           initPath,
+				SequenceNumber: InitSegmentSequenceNumber,
+				Size:           info.Size(),
+			}
+			select {
+			case ch <- segment:
+				w.log.Debug("init segment detected",
+					zap.String("method", "scan"),
+					zap.Int64("size_bytes", info.Size()))
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+
+	matches, _ := filepath.Glob(filepath.Join(w.dir, "segment_*.m4s"))
 	sort.Strings(matches)
 
 	for _, path := range matches {
@@ -137,8 +167,8 @@ func (w *SegmentWatcher) scan(ctx context.Context, ch chan<- Segment) {
 }
 
 func parseSequenceNumber(filename string) int64 {
-	// segment_00001.ts → 1
-	name := strings.TrimSuffix(filename, ".ts")
+	// segment_00001.m4s → 1
+	name := strings.TrimSuffix(filename, ".m4s")
 	parts := strings.Split(name, "_")
 	if len(parts) < 2 {
 		return 0

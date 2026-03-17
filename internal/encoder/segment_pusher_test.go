@@ -121,7 +121,7 @@ func TestConnectSegmentPusher_HappyPath(t *testing.T) {
 
 			// Create a fake segment file.
 			segmentDir := t.TempDir()
-			segmentPath := filepath.Join(segmentDir, fmt.Sprintf("segment_%05d.ts", testCase.sequenceNumber))
+			segmentPath := filepath.Join(segmentDir, fmt.Sprintf("segment_%05d.m4s", testCase.sequenceNumber))
 			if err := os.WriteFile(segmentPath, testCase.segmentData, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -177,7 +177,7 @@ func TestConnectSegmentPusher_Errors(t *testing.T) {
 	}{
 		{
 			name:        "FileNotFound",
-			segmentPath: "/nonexistent/segment_00001.ts",
+			segmentPath: "/nonexistent/segment_00001.m4s",
 			writeFile:   false,
 		},
 		{
@@ -201,7 +201,7 @@ func TestConnectSegmentPusher_Errors(t *testing.T) {
 			segmentPath := testCase.segmentPath
 			if testCase.writeFile {
 				segmentDir := t.TempDir()
-				segmentPath = filepath.Join(segmentDir, "segment_00001.ts")
+				segmentPath = filepath.Join(segmentDir, "segment_00001.m4s")
 				if err := os.WriteFile(segmentPath, testCase.fileData, 0o644); err != nil {
 					t.Fatal(err)
 				}

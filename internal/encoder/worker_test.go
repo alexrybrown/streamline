@@ -273,7 +273,7 @@ func TestWorker_PublishesSegmentEvents(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	// Create a fake segment file to trigger the watcher
-	segmentPath := filepath.Join(outputDir, "segment_00001.ts")
+	segmentPath := filepath.Join(outputDir, "segment_00001.m4s")
 	if err := os.WriteFile(segmentPath, []byte("fake segment data"), 0644); err != nil {
 		t.Fatal(err)
 	}

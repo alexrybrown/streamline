@@ -28,7 +28,7 @@ func TestPublishSegment_PushSucceeds_ThenPublishesKafkaEvent(t *testing.T) {
 	)
 
 	segment := Segment{
-		Path:           "/tmp/segment_00001.ts",
+		Path:           "/tmp/segment_00001.m4s",
 		SequenceNumber: 1,
 		Size:           4096,
 	}
@@ -80,7 +80,7 @@ func TestPublishSegment_PushFails_SkipsKafkaPublish(t *testing.T) {
 	)
 
 	segment := Segment{
-		Path:           "/tmp/segment_00002.ts",
+		Path:           "/tmp/segment_00002.m4s",
 		SequenceNumber: 2,
 		Size:           8192,
 	}
@@ -115,7 +115,7 @@ func TestPublishSegment_NilPusher_StillPublishesKafkaEvent(t *testing.T) {
 	)
 
 	segment := Segment{
-		Path:           "/tmp/segment_00003.ts",
+		Path:           "/tmp/segment_00003.m4s",
 		SequenceNumber: 3,
 		Size:           2048,
 	}

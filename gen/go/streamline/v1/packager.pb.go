@@ -7,13 +7,12 @@
 package streamlinev1
 
 import (
-	reflect "reflect"
-	sync "sync"
-	unsafe "unsafe"
-
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
+	reflect "reflect"
+	sync "sync"
+	unsafe "unsafe"
 )
 
 const (
@@ -28,6 +27,7 @@ type SegmentMetadata struct {
 	StreamId        string                 `protobuf:"bytes,1,opt,name=stream_id,json=streamId,proto3" json:"stream_id,omitempty"`
 	SequenceNumber  int64                  `protobuf:"varint,2,opt,name=sequence_number,json=sequenceNumber,proto3" json:"sequence_number,omitempty"`
 	DurationSeconds float64                `protobuf:"fixed64,3,opt,name=duration_seconds,json=durationSeconds,proto3" json:"duration_seconds,omitempty"`
+	IsInitSegment   bool                   `protobuf:"varint,4,opt,name=is_init_segment,json=isInitSegment,proto3" json:"is_init_segment,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -81,6 +81,13 @@ func (x *SegmentMetadata) GetDurationSeconds() float64 {
 		return x.DurationSeconds
 	}
 	return 0
+}
+
+func (x *SegmentMetadata) GetIsInitSegment() bool {
+	if x != nil {
+		return x.IsInitSegment
+	}
+	return false
 }
 
 type PushSegmentRequest struct {
@@ -221,11 +228,12 @@ var File_streamline_v1_packager_proto protoreflect.FileDescriptor
 
 const file_streamline_v1_packager_proto_rawDesc = "" +
 	"\n" +
-	"\x1cstreamline/v1/packager.proto\x12\rstreamline.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x82\x01\n" +
+	"\x1cstreamline/v1/packager.proto\x12\rstreamline.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xaa\x01\n" +
 	"\x0fSegmentMetadata\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\tR\bstreamId\x12'\n" +
 	"\x0fsequence_number\x18\x02 \x01(\x03R\x0esequenceNumber\x12)\n" +
-	"\x10duration_seconds\x18\x03 \x01(\x01R\x0fdurationSeconds\"u\n" +
+	"\x10duration_seconds\x18\x03 \x01(\x01R\x0fdurationSeconds\x12&\n" +
+	"\x0fis_init_segment\x18\x04 \x01(\bR\risInitSegment\"u\n" +
 	"\x12PushSegmentRequest\x12<\n" +
 	"\bmetadata\x18\x01 \x01(\v2\x1e.streamline.v1.SegmentMetadataH\x00R\bmetadata\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\t\n" +

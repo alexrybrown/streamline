@@ -37,7 +37,7 @@
 | 2 | `02-encoding-pipeline.md` | DONE | Segments on disk, events in Kafka |
 | 3 | `03-packaging-playback.md` | DONE | BBB plays in hls.js page |
 | 4 | `04-stream-manager.md` | DONE | ConnectRPC call starts stream end-to-end |
-| 5 | `05-cmaf-object-storage.md` | TODO | CMAF/fMP4 segments in MinIO + 2 ADRs |
+| 5 | `05-cmaf-object-storage.md` | IN PROGRESS | CMAF/fMP4 segments in MinIO + 2 ADRs |
 | 6 | `06-abr-multi-rendition.md` | TODO | 4-tier ABR with master playlist, adaptive switching in hls.js |
 | 7 | `07-pipeline-controller.md` | TODO | Kill encoder, controller recovers with segment continuity + 2 ADRs |
 | 8 | `08-cdn-low-latency.md` | TODO | nginx CDN cache + LL-HLS partial segments + latency analysis |
@@ -50,7 +50,7 @@ Epic 1 (Foundation)  done
   Epic 2 (Encoding Pipeline)  done
     Epic 3 (Packaging + Playback)  done
       Epic 4 (Stream Manager + Live Source + API)  done
-        Epic 5 (CMAF + Object Storage + 2 ADRs)  <-- NEXT
+        Epic 5 (CMAF + Object Storage + 2 ADRs)  <-- IN PROGRESS (5.1-5.3 done)
           Epic 6 (Multi-Rendition ABR)
             Epic 7 (Pipeline Controller + Failover + 2 ADRs)
               Epic 8 (CDN Simulation + Low-Latency)

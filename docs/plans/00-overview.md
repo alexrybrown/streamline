@@ -50,7 +50,7 @@ Epic 1 (Foundation)  done
   Epic 2 (Encoding Pipeline)  done
     Epic 3 (Packaging + Playback)  done
       Epic 4 (Stream Manager + Live Source + API)  done
-        Epic 5 (CMAF + Object Storage + 2 ADRs)  <-- IN PROGRESS (5.1-5.3 done)
+        Epic 5 (CMAF + Object Storage + 2 ADRs)  <-- IN PROGRESS (5.1-5.4, 5.8 done)
           Epic 6 (Multi-Rendition ABR)
             Epic 7 (Pipeline Controller + Failover + 2 ADRs)
               Epic 8 (CDN Simulation + Low-Latency)

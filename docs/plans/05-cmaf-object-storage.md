@@ -18,13 +18,13 @@
 
 ```
 5.1 MinIO Docker Compose ──> 5.2 S3 Storage Interface ──> 5.4 Packager Writes to MinIO ──> 5.5 E2E Verification
-                                                              ^                                    |
-5.3 FFmpeg CMAF Migration (encoder) ──────────────────────────┘                                    v
-                                                                              5.6 ADR: CMAF ─┐
-                                                                              5.7 ADR: Storage┘
+                                                              ^            |                       |
+5.3 FFmpeg CMAF Migration (encoder) ──────────────────────────┘            v                       v
+                                                              5.8 Quality Hardening    5.6 ADR: CMAF ─┐
+                                                                                       5.7 ADR: Storage┘
 ```
 
-**Stories 5.1+5.2 (infra/storage) and 5.3 (encoder CMAF) can be developed in parallel.** Story 5.4 integrates both. Story 5.5 is the e2e verification. Stories 5.6 and 5.7 (ADRs) can be written in parallel after 5.5.
+**Stories 5.1+5.2 (infra/storage) and 5.3 (encoder CMAF) can be developed in parallel.** Story 5.4 integrates both. Story 5.8 (quality hardening) can be done on the 5.4 branch before merge, in parallel with 5.5-5.7. Story 5.5 is the e2e verification. Stories 5.6 and 5.7 (ADRs) can be written in parallel after 5.5.
 
 ---
 
@@ -313,3 +313,59 @@ Open `web/verify.html`. hls.js should fetch `stream.m3u8`, then `init.mp4`, then
 **Verify (before merge) — this is the Epic 5 milestone:**
 - [ ] ADR follows format: Context, Decision, Why, Trade-offs, Alternatives Considered, Industry References
 - [ ] References practices across multiple companies
+
+---
+
+### Story 5.8: Packager Quality Hardening
+
+**Branch:** `story/5.4-packager-minio` (continuation of 5.4 branch)
+**Parallel:** yes (independent of 5.5, 5.6, 5.7 — can be done on the 5.4 branch before merge)
+
+Addresses three quality issues surfaced during code review of story 5.4.
+
+**Files:**
+- Modify: `internal/packager/receiver.go`
+- Modify: `internal/packager/service.go`
+- Modify: `internal/packager/service_test.go`
+- Modify: packager test files
+
+**Step 1: Add TTL-based eviction to receiver dedup map**
+
+The dedup map grows unboundedly — entries are only cleared via `ResetStream`. If a stream is never stopped (crash, orphan), entries accumulate forever.
+
+Fix:
+- Change dedup map value from `struct{}` to `time.Time` (insertion time)
+- Add `dedupTTL` constant (1 hour — segments older than this are certainly no longer retried by encoders)
+- Add `dedupSweepInterval` constant (5 minutes)
+- Start a background goroutine in `NewReceiver` that periodically evicts expired entries
+- The goroutine must respect a stop channel for clean shutdown (Receiver needs a `Close()` method or accept a context)
+- `ResetStream` still clears all entries for a stream immediately
+- `goleak.VerifyTestMain` is already registered — goroutine must stop cleanly
+
+**Step 2: Parallelize manifest write and Kafka publish in onSegmentWritten**
+
+`onSegmentWritten` runs manifest write (up to 5s) then Kafka publish (up to 5s) sequentially. These are independent — the segment is already durably stored.
+
+Fix:
+- Use `errgroup.Group` to run manifest write and Kafka publish concurrently
+- Both already have independent timeout contexts from `context.Background()` (intentional)
+- Log errors from each independently (current behavior preserved)
+- Callback wall-clock time drops from sum to max of the two operations
+
+**Step 3: Consolidate test publisher helpers**
+
+`spyPublisher` and `failingPublisher` duplicate recording logic (mutex, calls slice, `publishCalls()` method).
+
+Fix:
+- Embed `spyPublisher` in `failingPublisher` to inherit recording behavior
+- Override only `Publish` in `failingPublisher` for error injection
+- Optionally: make `newTestServiceEnv` accept functional options so the 3 tests that bypass it can use it with custom store/publisher
+
+**Verify (before merge):**
+- [ ] `go test ./internal/packager/... -race` passes
+- [ ] Dedup entries evicted after TTL expires (test with short TTL)
+- [ ] Non-expired entries retained
+- [ ] Sweep goroutine stops cleanly (goleak passes)
+- [ ] Manifest write and Kafka publish run concurrently (test with slow fakes)
+- [ ] No duplicate recording code in test publishers
+- [ ] `go test ./... -race` passes (no regressions)

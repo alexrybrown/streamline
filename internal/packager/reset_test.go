@@ -1,8 +1,7 @@
 package packager_test
 
 import (
-	"os"
-	"path/filepath"
+	"context"
 	"strings"
 	"testing"
 
@@ -34,12 +33,12 @@ func TestReceiver_ResetStream(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			outputDir := t.TempDir()
+			store := newFakeStore()
 
 			callCount := 0
 			receiver := packager.NewReceiver(packager.ReceiverConfig{
-				OutputDir: outputDir,
-				Log:       zap.NewNop(),
+				Store: store,
+				Log:   zap.NewNop(),
 				OnSegmentWritten: func(streamID string, segment packager.SegmentInfo) {
 					callCount++
 				},
@@ -68,14 +67,14 @@ func TestReceiver_ResetStream(t *testing.T) {
 			}
 
 			if !tt.expectDeduped {
-				// Verify the new data was written to disk.
-				segmentPath := filepath.Join(outputDir, tt.verifyStreamID, "segment_00000.ts")
-				data, err := os.ReadFile(segmentPath)
-				if err != nil {
-					t.Fatalf("read segment after reset: %v", err)
+				// Verify the new data was written to object storage.
+				key := tt.verifyStreamID + "/segment_00000.m4s"
+				content, ok := store.get(key)
+				if !ok {
+					t.Fatalf("segment not found in store at key %q after reset", key)
 				}
-				if string(data) != string(newData) {
-					t.Errorf("expected new data after reset, got %q", string(data))
+				if string(content) != string(newData) {
+					t.Errorf("expected new data after reset, got %q", string(content))
 				}
 			}
 		})
@@ -105,18 +104,20 @@ func TestManifestGenerator_ResetStream(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			outputDir := t.TempDir()
+			store := newFakeStore()
 			generator := packager.NewManifestGenerator(packager.ManifestGeneratorConfig{
-				OutputDir:      outputDir,
+				Store:          store,
 				TargetDuration: 6,
 				WindowSize:     10,
 				Log:            zap.NewNop(),
 			})
 
+			ctx := context.Background()
+
 			// Add segment 1 to both streams.
 			for _, streamID := range []string{"stream-a", "stream-b"} {
-				if err := generator.AddSegment(streamID, packager.SegmentInfo{
-					Filename: "segment_00001.ts", SequenceNumber: 1, DurationSeconds: 6.0,
+				if err := generator.AddSegment(ctx, streamID, packager.SegmentInfo{
+					Filename: "segment_00001.m4s", SequenceNumber: 1, DurationSeconds: 6.0,
 				}); err != nil {
 					t.Fatalf("AddSegment %s: %v", streamID, err)
 				}
@@ -127,34 +128,32 @@ func TestManifestGenerator_ResetStream(t *testing.T) {
 
 			if tt.expectCleared {
 				// Add a fresh segment 0 after reset; playlist should start fresh.
-				if err := generator.AddSegment(tt.verifyStreamID, packager.SegmentInfo{
-					Filename: "segment_00000.ts", SequenceNumber: 0, DurationSeconds: 6.0,
+				if err := generator.AddSegment(ctx, tt.verifyStreamID, packager.SegmentInfo{
+					Filename: "segment_00000.m4s", SequenceNumber: 0, DurationSeconds: 6.0,
 				}); err != nil {
 					t.Fatalf("AddSegment after reset: %v", err)
 				}
 
-				playlistPath := filepath.Join(outputDir, tt.verifyStreamID, "stream.m3u8")
-				data, err := os.ReadFile(playlistPath)
-				if err != nil {
-					t.Fatalf("read playlist: %v", err)
+				rawContent, ok := store.get(tt.verifyStreamID + "/stream.m3u8")
+				if !ok {
+					t.Fatal("playlist not found in store after reset")
 				}
-				content := string(data)
+				content := string(rawContent)
 
 				if !strings.Contains(content, "#EXT-X-MEDIA-SEQUENCE:0") {
 					t.Errorf("expected media sequence 0 after reset, got:\n%s", content)
 				}
-				if strings.Contains(content, "segment_00001.ts") {
+				if strings.Contains(content, "segment_00001.m4s") {
 					t.Errorf("expected old segment cleared after reset, got:\n%s", content)
 				}
 			} else {
 				// Verify the un-reset stream still has its segment.
-				playlistPath := filepath.Join(outputDir, tt.verifyStreamID, "stream.m3u8")
-				data, err := os.ReadFile(playlistPath)
-				if err != nil {
-					t.Fatalf("read playlist: %v", err)
+				rawContent, ok := store.get(tt.verifyStreamID + "/stream.m3u8")
+				if !ok {
+					t.Fatal("playlist not found in store")
 				}
-				if !strings.Contains(string(data), "segment_00001.ts") {
-					t.Errorf("expected segment_00001.ts to remain after resetting a different stream")
+				if !strings.Contains(string(rawContent), "segment_00001.m4s") {
+					t.Errorf("expected segment_00001.m4s to remain after resetting a different stream")
 				}
 			}
 		})
@@ -174,22 +173,21 @@ func TestService_ResetStream_ClearsDedupAndManifest(t *testing.T) {
 	newData := []byte("after-reset")
 	pushSegment(t, env.Client, "stream-reset", 0, 6.0, newData)
 
-	segmentPath := filepath.Join(env.OutputDir, "stream-reset", "segment_00000.ts")
-	data, err := os.ReadFile(segmentPath)
-	if err != nil {
-		t.Fatalf("read segment: %v", err)
+	// Verify new segment data was stored in object storage.
+	content, ok := env.Store.get("stream-reset/segment_00000.m4s")
+	if !ok {
+		t.Fatal("segment not found in store after reset")
 	}
-	if string(data) != string(newData) {
-		t.Errorf("expected new data after reset, got %q", string(data))
+	if string(content) != string(newData) {
+		t.Errorf("expected new data after reset, got %q", string(content))
 	}
 
 	// Verify manifest has fresh media sequence.
-	playlistPath := filepath.Join(env.OutputDir, "stream-reset", "stream.m3u8")
-	playlistData, err := os.ReadFile(playlistPath)
-	if err != nil {
-		t.Fatalf("read playlist: %v", err)
+	playlistContent, ok := env.Store.get("stream-reset/stream.m3u8")
+	if !ok {
+		t.Fatal("playlist not found in store after reset")
 	}
-	if !strings.Contains(string(playlistData), "#EXT-X-MEDIA-SEQUENCE:0") {
-		t.Errorf("expected fresh media sequence 0 after reset, got:\n%s", string(playlistData))
+	if !strings.Contains(string(playlistContent), "#EXT-X-MEDIA-SEQUENCE:0") {
+		t.Errorf("expected fresh media sequence 0 after reset, got:\n%s", string(playlistContent))
 	}
 }

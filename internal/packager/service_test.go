@@ -7,8 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -56,6 +54,7 @@ type testServiceEnv struct {
 	Client    streamlinev1connect.PackagerServiceClient
 	Service   *packager.Service
 	Spy       *spyPublisher
+	Store     *fakeStore
 	OutputDir string
 	ServerURL string
 }
@@ -66,9 +65,11 @@ func newTestServiceEnv(t *testing.T) testServiceEnv {
 	t.Helper()
 	outputDir := t.TempDir()
 	spy := &spyPublisher{}
+	store := newFakeStore()
 
 	service := packager.NewService(packager.ServiceConfig{
 		OutputDir:      outputDir,
+		Store:          store,
 		TargetDuration: 6,
 		WindowSize:     5,
 		Log:            zap.NewNop(),
@@ -85,6 +86,7 @@ func newTestServiceEnv(t *testing.T) testServiceEnv {
 		Client:    client,
 		Service:   service,
 		Spy:       spy,
+		Store:     store,
 		OutputDir: outputDir,
 		ServerURL: server.URL,
 	}
@@ -96,28 +98,26 @@ func TestService_SegmentPipelineUpdatesManifestAndPublishesEvent(t *testing.T) {
 	segmentData := []byte("test segment content for pipeline")
 	pushSegment(t, env.Client, "stream-1", 3, 6.0, segmentData)
 
-	// Verify segment file was written to disk.
-	segmentPath := filepath.Join(env.OutputDir, "stream-1", "segment_00003.ts")
-	fileData, err := os.ReadFile(segmentPath)
-	if err != nil {
-		t.Fatalf("segment file not found: %v", err)
+	// Verify segment was written to object storage.
+	content, ok := env.Store.get("stream-1/segment_00003.m4s")
+	if !ok {
+		t.Fatal("segment not found in store at expected key")
 	}
-	if string(fileData) != string(segmentData) {
-		t.Errorf("segment content mismatch:\n  got:  %q\n  want: %q", string(fileData), string(segmentData))
+	if string(content) != string(segmentData) {
+		t.Errorf("segment content mismatch:\n  got:  %q\n  want: %q", string(content), string(segmentData))
 	}
 
-	// Verify manifest was generated with the segment entry.
-	playlistPath := filepath.Join(env.OutputDir, "stream-1", "stream.m3u8")
-	playlistData, err := os.ReadFile(playlistPath)
-	if err != nil {
-		t.Fatalf("playlist file not found: %v", err)
+	// Verify manifest was written to the store.
+	playlistRaw, ok := env.Store.get("stream-1/stream.m3u8")
+	if !ok {
+		t.Fatal("playlist not found in store")
 	}
-	playlist := string(playlistData)
+	playlist := string(playlistRaw)
 	if !strings.Contains(playlist, "#EXTM3U") {
 		t.Error("playlist missing #EXTM3U header")
 	}
-	if !strings.Contains(playlist, "segment_00003.ts") {
-		t.Error("playlist missing segment_00003.ts entry")
+	if !strings.Contains(playlist, "segment_00003.m4s") {
+		t.Error("playlist missing segment_00003.m4s entry")
 	}
 	if !strings.Contains(playlist, "#EXTINF:6.000,") {
 		t.Errorf("playlist missing expected EXTINF entry, got:\n%s", playlist)
@@ -151,52 +151,34 @@ func TestService_SegmentPipelineUpdatesManifestAndPublishesEvent(t *testing.T) {
 	}
 }
 
-func TestService_HLSContentServedViaHTTP(t *testing.T) {
+func TestService_SegmentAndManifestWrittenToStore(t *testing.T) {
+	// Verifies that after a successful PushSegment, both the segment data and
+	// the updated HLS playlist are available in the object store at the expected keys.
+	// HLS serving via HTTP is covered by Story 5.5 (S3 proxy handler).
 	env := newTestServiceEnv(t)
 
 	segmentData := []byte("hls content test segment")
 	pushSegment(t, env.Client, "stream-1", 1, 6.0, segmentData)
 
-	// GET the HLS playlist via HTTP.
-	playlistURL := env.ServerURL + "/hls/stream-1/stream.m3u8"
-	response, err := http.Get(playlistURL)
-	if err != nil {
-		t.Fatalf("GET playlist: %v", err)
+	// Verify segment in store.
+	segmentContent, ok := env.Store.get("stream-1/segment_00001.m4s")
+	if !ok {
+		t.Fatal("segment not found in store")
 	}
-	defer func() { _ = response.Body.Close() }()
-
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK, got %d", response.StatusCode)
+	if string(segmentContent) != string(segmentData) {
+		t.Errorf("segment content mismatch:\n  got:  %q\n  want: %q", string(segmentContent), string(segmentData))
 	}
 
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
+	// Verify playlist in store.
+	playlistRaw, ok := env.Store.get("stream-1/stream.m3u8")
+	if !ok {
+		t.Fatal("playlist not found in store")
 	}
-	if !strings.Contains(string(body), "#EXTM3U") {
-		t.Errorf("expected HLS playlist content, got:\n%s", string(body))
+	if !strings.Contains(string(playlistRaw), "#EXTM3U") {
+		t.Errorf("expected HLS playlist content, got:\n%s", string(playlistRaw))
 	}
-	if !strings.Contains(string(body), "segment_00001.ts") {
-		t.Errorf("expected segment entry in playlist, got:\n%s", string(body))
-	}
-
-	// GET the segment file via HTTP.
-	segmentURL := env.ServerURL + "/hls/stream-1/segment_00001.ts"
-	segmentResponse, err := http.Get(segmentURL)
-	if err != nil {
-		t.Fatalf("GET segment: %v", err)
-	}
-	defer func() { _ = segmentResponse.Body.Close() }()
-
-	if segmentResponse.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK for segment, got %d", segmentResponse.StatusCode)
-	}
-	segmentBody, err := io.ReadAll(segmentResponse.Body)
-	if err != nil {
-		t.Fatalf("read segment body: %v", err)
-	}
-	if string(segmentBody) != string(segmentData) {
-		t.Errorf("segment content mismatch:\n  got:  %q\n  want: %q", string(segmentBody), string(segmentData))
+	if !strings.Contains(string(playlistRaw), "segment_00001.m4s") {
+		t.Errorf("expected segment entry in playlist, got:\n%s", string(playlistRaw))
 	}
 }
 
@@ -233,12 +215,27 @@ func (publisher *failingPublisher) publishCalls() []publishCall {
 	return result
 }
 
+// failOnPlaylistStore is a fakeStore that succeeds for segment writes but
+// returns an error when asked to write a playlist (.m3u8) key.
+type failOnPlaylistStore struct {
+	*fakeStore
+}
+
+func (store *failOnPlaylistStore) PutObject(ctx context.Context, key string, data io.Reader, size int64) error {
+	if strings.HasSuffix(key, ".m3u8") {
+		return errors.New("injected playlist write failure")
+	}
+	return store.fakeStore.PutObject(ctx, key, data, size)
+}
+
 func TestService_OnSegmentWritten_ManifestFailureSkipsPublish(t *testing.T) {
 	outputDir := t.TempDir()
 	spy := &spyPublisher{}
+	store := &failOnPlaylistStore{fakeStore: newFakeStore()}
 
 	service := packager.NewService(packager.ServiceConfig{
 		OutputDir:      outputDir,
+		Store:          store,
 		TargetDuration: 6,
 		WindowSize:     5,
 		Log:            zap.NewNop(),
@@ -252,50 +249,9 @@ func TestService_OnSegmentWritten_ManifestFailureSkipsPublish(t *testing.T) {
 
 	client := streamlinev1connect.NewPackagerServiceClient(server.Client(), server.URL)
 
-	// Push one segment successfully so the stream directory exists.
-	pushSegment(t, client, "stream-manifest-fail", 1, 6.0, []byte("first segment"))
-
-	// Make the stream directory read-only so the manifest write fails on the next segment.
-	streamDir := filepath.Join(outputDir, "stream-manifest-fail")
-	if err := os.Chmod(streamDir, 0o444); err != nil {
-		t.Fatalf("chmod stream dir: %v", err)
-	}
-	t.Cleanup(func() {
-		// Restore permissions so t.TempDir cleanup succeeds.
-		_ = os.Chmod(streamDir, 0o755)
-	})
-
-	// Push a second segment. The receiver writes to a new temp file which will fail
-	// because the directory is read-only. The segment push itself will fail with an
-	// internal error, and the onSegmentWritten callback will never fire.
-	// However, receiver creates the stream dir with MkdirAll which won't fail if it
-	// already exists — but os.Create for the temp file will fail in read-only dir.
-	// So let's instead make a subdirectory approach: we need the segment write to
-	// succeed but the manifest write to fail. We can do that by pushing to a stream
-	// whose directory we pre-create as read-only for the playlist file.
-
-	// Restore write permission so receiver can write segment file.
-	if err := os.Chmod(streamDir, 0o755); err != nil {
-		t.Fatalf("restore chmod: %v", err)
-	}
-
-	// Remove the playlist file and make the directory read-only for new files
-	// won't work — we need a different approach. Let's create a file at the
-	// playlist temp path to block the atomic rename.
-	playlistTmpPath := filepath.Join(streamDir, "stream.m3u8.tmp")
-	if err := os.MkdirAll(playlistTmpPath, 0o755); err != nil {
-		t.Fatalf("create blocking dir: %v", err)
-	}
-
-	// Reset spy to count only new publish calls.
-	spy.mu.Lock()
-	spy.calls = nil
-	spy.mu.Unlock()
-
-	// Push second segment. The receiver will write the segment file, then
-	// onSegmentWritten fires. The manifest generator will try to write
-	// stream.m3u8.tmp but it's now a directory, so WriteFile fails.
-	pushSegment(t, client, "stream-manifest-fail", 2, 6.0, []byte("second segment"))
+	// Push a segment. The receiver writes to the store, then onSegmentWritten fires.
+	// The manifest generator tries to write the playlist but the store returns an error.
+	pushSegment(t, client, "stream-manifest-fail", 1, 6.0, []byte("segment"))
 
 	// Verify no Kafka event was published because manifest update failed.
 	calls := spy.publishCalls()
@@ -307,9 +263,11 @@ func TestService_OnSegmentWritten_ManifestFailureSkipsPublish(t *testing.T) {
 func TestService_OnSegmentWritten_PublishFailureStillWritesSegmentAndManifest(t *testing.T) {
 	outputDir := t.TempDir()
 	publisher := newFailingPublisher(errors.New("kafka broker unavailable"))
+	store := newFakeStore()
 
 	service := packager.NewService(packager.ServiceConfig{
 		OutputDir:      outputDir,
+		Store:          store,
 		TargetDuration: 6,
 		WindowSize:     5,
 		Log:            zap.NewNop(),
@@ -326,24 +284,22 @@ func TestService_OnSegmentWritten_PublishFailureStillWritesSegmentAndManifest(t 
 	segmentData := []byte("segment with publish failure")
 	pushSegment(t, client, "stream-pub-fail", 1, 6.0, segmentData)
 
-	// Verify the segment file was still written to disk.
-	segmentPath := filepath.Join(outputDir, "stream-pub-fail", "segment_00001.ts")
-	fileData, err := os.ReadFile(segmentPath)
-	if err != nil {
-		t.Fatalf("segment file not found: %v", err)
+	// Verify the segment was still written to object storage.
+	content, ok := store.get("stream-pub-fail/segment_00001.m4s")
+	if !ok {
+		t.Fatal("segment not found in store")
 	}
-	if string(fileData) != string(segmentData) {
-		t.Errorf("segment content mismatch:\n  got:  %q\n  want: %q", string(fileData), string(segmentData))
+	if string(content) != string(segmentData) {
+		t.Errorf("segment content mismatch:\n  got:  %q\n  want: %q", string(content), string(segmentData))
 	}
 
-	// Verify the manifest was still updated (manifest write happens before publish).
-	playlistPath := filepath.Join(outputDir, "stream-pub-fail", "stream.m3u8")
-	playlistData, err := os.ReadFile(playlistPath)
-	if err != nil {
-		t.Fatalf("playlist file not found: %v", err)
+	// Verify the manifest was still updated in the store (manifest write happens before publish).
+	playlistRaw, ok := store.get("stream-pub-fail/stream.m3u8")
+	if !ok {
+		t.Fatal("playlist not found in store")
 	}
-	if !strings.Contains(string(playlistData), "segment_00001.ts") {
-		t.Errorf("playlist missing segment entry, got:\n%s", string(playlistData))
+	if !strings.Contains(string(playlistRaw), "segment_00001.m4s") {
+		t.Errorf("playlist missing segment entry, got:\n%s", string(playlistRaw))
 	}
 
 	// Verify Publish was called (even though it failed).
@@ -360,6 +316,7 @@ func TestService_WithCORS_PreflightReturnsHeaders(t *testing.T) {
 	allowedOrigin := "http://localhost:3000"
 	service := packager.NewService(packager.ServiceConfig{
 		OutputDir:      outputDir,
+		Store:          newFakeStore(),
 		TargetDuration: 6,
 		WindowSize:     5,
 		Log:            zap.NewNop(),
@@ -417,6 +374,7 @@ func TestNewService_NilLogDefaultsToNop(t *testing.T) {
 	// NewService with nil Log should not panic and should work normally.
 	service := packager.NewService(packager.ServiceConfig{
 		OutputDir:      outputDir,
+		Store:          newFakeStore(),
 		TargetDuration: 6,
 		WindowSize:     5,
 		Log:            nil,
@@ -445,6 +403,7 @@ func TestService_Run_GracefulShutdown(t *testing.T) {
 
 	service := packager.NewService(packager.ServiceConfig{
 		OutputDir:      outputDir,
+		Store:          newFakeStore(),
 		TargetDuration: 6,
 		WindowSize:     5,
 		Log:            zap.NewNop(),
@@ -480,6 +439,7 @@ func TestService_Run_ServerErrorReturned(t *testing.T) {
 
 	service := packager.NewService(packager.ServiceConfig{
 		OutputDir:      outputDir,
+		Store:          newFakeStore(),
 		TargetDuration: 6,
 		WindowSize:     5,
 		Log:            zap.NewNop(),
@@ -531,6 +491,7 @@ func TestNewService_PanicsOnInvalidConfig(t *testing.T) {
 			name: "empty OutputDir",
 			config: packager.ServiceConfig{
 				OutputDir:      "",
+				Store:          newFakeStore(),
 				TargetDuration: 6,
 				WindowSize:     5,
 				Publisher:      &spyPublisher{},
@@ -538,9 +499,21 @@ func TestNewService_PanicsOnInvalidConfig(t *testing.T) {
 			expectedMessage: "packager.ServiceConfig: OutputDir must not be empty",
 		},
 		{
+			name: "nil Store",
+			config: packager.ServiceConfig{
+				OutputDir:      "/tmp/test",
+				Store:          nil,
+				TargetDuration: 6,
+				WindowSize:     5,
+				Publisher:      &spyPublisher{},
+			},
+			expectedMessage: "packager.ServiceConfig: Store must not be nil",
+		},
+		{
 			name: "nil Publisher",
 			config: packager.ServiceConfig{
 				OutputDir:      "/tmp/test",
+				Store:          newFakeStore(),
 				TargetDuration: 6,
 				WindowSize:     5,
 				Publisher:      nil,
@@ -551,6 +524,7 @@ func TestNewService_PanicsOnInvalidConfig(t *testing.T) {
 			name: "zero TargetDuration",
 			config: packager.ServiceConfig{
 				OutputDir:      "/tmp/test",
+				Store:          newFakeStore(),
 				TargetDuration: 0,
 				WindowSize:     5,
 				Publisher:      &spyPublisher{},
@@ -561,6 +535,7 @@ func TestNewService_PanicsOnInvalidConfig(t *testing.T) {
 			name: "zero WindowSize",
 			config: packager.ServiceConfig{
 				OutputDir:      "/tmp/test",
+				Store:          newFakeStore(),
 				TargetDuration: 6,
 				WindowSize:     0,
 				Publisher:      &spyPublisher{},

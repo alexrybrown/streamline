@@ -1,10 +1,9 @@
 package packager
 
 import (
+	"bytes"
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -17,51 +16,56 @@ import (
 )
 
 const (
-	// segmentFilenameFormat is the format string for segment filenames.
-	// Uses 5-digit zero-padded sequence numbers (e.g., segment_00003.ts).
-	segmentFilenameFormat = "segment_%05d.ts"
+	// segmentFilenameFormat is the format string for regular segment filenames.
+	// Uses 5-digit zero-padded sequence numbers (e.g., segment_00003.m4s).
+	segmentFilenameFormat = "segment_%05d.m4s"
 
-	// tempFileSuffix is appended to segment filenames during writing
-	// to enable atomic rename on completion.
-	tempFileSuffix = ".tmp"
+	// initSegmentFilename is the fixed filename for fMP4 initialization segments.
+	// All streams share this name; stream identity is encoded in the object key prefix.
+	initSegmentFilename = "init.mp4"
+
+	// putObjectTimeout is the maximum time allowed for a single PutObject call.
+	// Prevents indefinite blocking if the object store is slow or unresponsive.
+	putObjectTimeout = 30 * time.Second
 )
 
-// SegmentWrittenFunc is called after a segment is successfully written to disk.
+// SegmentWrittenFunc is called after a segment is successfully written to the store.
 // It receives the stream ID and segment metadata. This enables the service
 // layer to update manifests and publish events without tight coupling.
 type SegmentWrittenFunc func(streamID string, segment SegmentInfo)
 
 // ReceiverConfig holds configuration for the segment Receiver.
 type ReceiverConfig struct {
-	OutputDir        string
+	Store            segmentStore
 	Log              *zap.Logger
 	OnSegmentWritten SegmentWrittenFunc
 }
 
 // Receiver implements the PackagerServiceHandler interface. It receives
-// streamed segment data from encoder workers and writes segments to disk.
+// streamed segment data from encoder workers and writes segments to object storage.
 type Receiver struct {
-	outputDir        string
+	store            segmentStore
 	log              *zap.Logger
 	onSegmentWritten SegmentWrittenFunc
 
-	// dedup tracks segments that have already been written to disk.
-	// Key format: "streamID/sequenceNumber".
+	// dedup tracks segments that have already been written to the store.
+	// Key format: "streamID/sequenceNumber" for regular segments,
+	// "streamID/init" for init segments (distinct from sequence-based keys).
 	dedup   map[string]struct{}
 	dedupMu sync.Mutex
 }
 
 // NewReceiver creates a new Receiver with the given configuration.
-// OutputDir must be non-empty. A nil Log defaults to a no-op logger.
+// Store must not be nil. A nil Log defaults to a no-op logger.
 func NewReceiver(cfg ReceiverConfig) *Receiver {
-	if cfg.OutputDir == "" {
-		panic("packager.ReceiverConfig: OutputDir must not be empty")
+	if cfg.Store == nil {
+		panic("packager.ReceiverConfig: Store must not be nil")
 	}
 	if cfg.Log == nil {
 		cfg.Log = zap.NewNop()
 	}
 	return &Receiver{
-		outputDir:        cfg.OutputDir,
+		store:            cfg.Store,
 		log:              cfg.Log.Named("receiver"),
 		onSegmentWritten: cfg.OnSegmentWritten,
 		dedup:            make(map[string]struct{}),
@@ -104,11 +108,21 @@ func (receiver *Receiver) PushSegment(ctx context.Context, stream *connect.Clien
 
 	streamID := metadata.GetStreamId()
 	sequenceNumber := metadata.GetSequenceNumber()
-	dedupKey := fmt.Sprintf("%s/%d", streamID, sequenceNumber)
+	isInit := metadata.GetIsInitSegment()
+
+	// Init segments use a dedicated dedup key to avoid collisions with
+	// sequence-number-based keys (which use numeric suffixes).
+	var dedupKey string
+	if isInit {
+		dedupKey = fmt.Sprintf("%s/init", streamID)
+	} else {
+		dedupKey = fmt.Sprintf("%s/%d", streamID, sequenceNumber)
+	}
 
 	log = log.With(
 		zap.String("streamID", streamID),
 		zap.Int64("sequenceNumber", sequenceNumber),
+		zap.Bool("isInit", isInit),
 	)
 
 	log.Info("receiving segment")
@@ -122,7 +136,7 @@ func (receiver *Receiver) PushSegment(ctx context.Context, stream *connect.Clien
 	receiver.dedupMu.Unlock()
 
 	if duplicate {
-		// Drain the stream but skip disk writes.
+		// Drain the stream but skip the store write.
 		var bytesReceived int64
 		for stream.Receive() {
 			chunk := stream.Msg().GetChunk()
@@ -138,51 +152,34 @@ func (receiver *Receiver) PushSegment(ctx context.Context, stream *connect.Clien
 		}), nil
 	}
 
-	// Create the stream output directory.
-	streamDir := filepath.Join(receiver.outputDir, streamID)
-	if err := os.MkdirAll(streamDir, 0o750); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("create stream directory: %w", err))
-	}
-
-	// Write chunks to a temp file for atomic rename on completion.
-	segmentFilename := fmt.Sprintf(segmentFilenameFormat, sequenceNumber)
-	finalPath := filepath.Join(streamDir, segmentFilename)
-	tempPath := finalPath + tempFileSuffix
-
-	tempFile, err := os.Create(filepath.Clean(tempPath))
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("create temp file: %w", err))
-	}
-	defer func() {
-		// Clean up temp file on error; on success it will have been renamed.
-		_ = tempFile.Close()
-		_ = os.Remove(tempPath)
-	}()
-
-	var bytesReceived int64
+	// Collect all chunks into a buffer so we can provide the exact size to PutObject.
+	// S3 PUTs are atomic, so no temp-file/rename is needed.
+	var buffer bytes.Buffer
 	for stream.Receive() {
 		chunk := stream.Msg().GetChunk()
-		written, writeErr := tempFile.Write(chunk)
-		if writeErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("write chunk: %w", writeErr))
+		if _, err := buffer.Write(chunk); err != nil {
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("buffer chunk: %w", err))
 		}
-		bytesReceived += int64(written)
 	}
 	if err := stream.Err(); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("stream error: %w", err))
 	}
 
-	// Sync and close before rename to ensure data is flushed.
-	if err := tempFile.Sync(); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("sync temp file: %w", err))
-	}
-	if err := tempFile.Close(); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("close temp file: %w", err))
-	}
+	bytesReceived := int64(buffer.Len())
 
-	// Atomic rename from temp to final path.
-	if err := os.Rename(tempPath, finalPath); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("rename temp file to final: %w", err))
+	var segmentFilename string
+	if isInit {
+		segmentFilename = initSegmentFilename
+	} else {
+		segmentFilename = fmt.Sprintf(segmentFilenameFormat, sequenceNumber)
+	}
+	objectKey := fmt.Sprintf("%s/%s", streamID, segmentFilename)
+
+	putCtx, cancel := context.WithTimeout(ctx, putObjectTimeout)
+	defer cancel()
+
+	if err := receiver.store.PutObject(putCtx, objectKey, &buffer, bytesReceived); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("put object %q: %w", objectKey, err))
 	}
 
 	if receiver.onSegmentWritten != nil {
@@ -195,6 +192,7 @@ func (receiver *Receiver) PushSegment(ctx context.Context, stream *connect.Clien
 
 	log.Info("segment written",
 		zap.Int64("bytesReceived", bytesReceived),
+		zap.String("objectKey", objectKey),
 	)
 
 	return connect.NewResponse(&streamlinev1.PushSegmentResponse{

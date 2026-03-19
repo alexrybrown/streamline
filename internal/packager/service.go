@@ -39,8 +39,10 @@ const (
 
 // ServiceConfig holds configuration for the packager Service.
 type ServiceConfig struct {
-	// OutputDir is the base directory for segment files and HLS playlists.
+	// OutputDir is the base directory for HLS playlists served by the file server.
 	OutputDir string
+	// Store is the object storage backend for segment and manifest writes.
+	Store segmentStore
 	// TargetDuration is the EXT-X-TARGETDURATION value in seconds.
 	TargetDuration int
 	// WindowSize is the maximum number of segments in the sliding window playlist.
@@ -75,6 +77,9 @@ func NewService(cfg ServiceConfig) *Service {
 	if cfg.OutputDir == "" {
 		panic("packager.ServiceConfig: OutputDir must not be empty")
 	}
+	if cfg.Store == nil {
+		panic("packager.ServiceConfig: Store must not be nil")
+	}
 	if cfg.Publisher == nil {
 		panic("packager.ServiceConfig: Publisher must not be nil")
 	}
@@ -91,7 +96,7 @@ func NewService(cfg ServiceConfig) *Service {
 	log := cfg.Log.Named("service")
 
 	manifest := NewManifestGenerator(ManifestGeneratorConfig{
-		OutputDir:      cfg.OutputDir,
+		Store:          cfg.Store,
 		TargetDuration: cfg.TargetDuration,
 		WindowSize:     cfg.WindowSize,
 		Log:            cfg.Log,
@@ -106,7 +111,7 @@ func NewService(cfg ServiceConfig) *Service {
 	}
 
 	service.receiver = NewReceiver(ReceiverConfig{
-		OutputDir:        cfg.OutputDir,
+		Store:            cfg.Store,
 		Log:              cfg.Log,
 		OnSegmentWritten: service.onSegmentWritten,
 	})
@@ -140,7 +145,10 @@ func (service *Service) onSegmentWritten(streamID string, segment SegmentInfo) {
 		zap.Int64("sequenceNumber", segment.SequenceNumber),
 	)
 
-	if err := service.manifest.AddSegment(streamID, segment); err != nil {
+	manifestCtx, manifestCancel := context.WithTimeout(context.Background(), kafkaPublishTimeout)
+	defer manifestCancel()
+
+	if err := service.manifest.AddSegment(manifestCtx, streamID, segment); err != nil {
 		log.Error("failed to update manifest", zap.Error(err))
 		return
 	}

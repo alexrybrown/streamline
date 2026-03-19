@@ -3,11 +3,11 @@ package packager_test
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"strings"
+	"sync"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -17,6 +17,55 @@ import (
 	"github.com/alexrybrown/streamline/gen/go/streamline/v1/streamlinev1connect"
 	"github.com/alexrybrown/streamline/internal/packager"
 )
+
+// fakeStore is a hand-written fake for the segmentStore interface.
+// It records all PutObject calls for assertions.
+type fakeStore struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	putErr  error
+}
+
+func newFakeStore() *fakeStore {
+	return &fakeStore{objects: make(map[string][]byte)}
+}
+
+func (store *fakeStore) PutObject(_ context.Context, key string, data io.Reader, _ int64) error {
+	if store.putErr != nil {
+		return store.putErr
+	}
+	content, err := io.ReadAll(data)
+	if err != nil {
+		return err
+	}
+	store.mu.Lock()
+	store.objects[key] = content
+	store.mu.Unlock()
+	return nil
+}
+
+func (store *fakeStore) GetObject(_ context.Context, key string) (io.ReadCloser, error) {
+	store.mu.Lock()
+	content, ok := store.objects[key]
+	store.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("key not found: %s", key)
+	}
+	return io.NopCloser(bytes.NewReader(content)), nil
+}
+
+func (store *fakeStore) get(key string) ([]byte, bool) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	content, ok := store.objects[key]
+	return content, ok
+}
+
+func (store *fakeStore) count() int {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return len(store.objects)
+}
 
 // newClientForReceiver starts an httptest server for the given Receiver and returns a client.
 func newClientForReceiver(t *testing.T, receiver *packager.Receiver) streamlinev1connect.PackagerServiceClient {
@@ -30,34 +79,46 @@ func newClientForReceiver(t *testing.T, receiver *packager.Receiver) streamlinev
 	return streamlinev1connect.NewPackagerServiceClient(server.Client(), server.URL)
 }
 
-func newTestClient(t *testing.T, outputDir string) streamlinev1connect.PackagerServiceClient {
+func newTestClient(t *testing.T, store *fakeStore) streamlinev1connect.PackagerServiceClient {
 	t.Helper()
 	receiver := packager.NewReceiver(packager.ReceiverConfig{
-		OutputDir: outputDir,
-		Log:       zap.NewNop(),
+		Store: store,
+		Log:   zap.NewNop(),
 	})
 	return newClientForReceiver(t, receiver)
 }
 
 func pushSegment(t *testing.T, client streamlinev1connect.PackagerServiceClient, streamID string, sequenceNumber int64, duration float64, data []byte) *connect.Response[streamlinev1.PushSegmentResponse] {
 	t.Helper()
+	return pushSegmentFull(t, client, streamID, sequenceNumber, duration, false, data)
+}
+
+func pushInitSegment(t *testing.T, client streamlinev1connect.PackagerServiceClient, streamID string, data []byte) *connect.Response[streamlinev1.PushSegmentResponse] {
+	t.Helper()
+	// Init segments use sequence number -1 and IsInitSegment=true per encoder convention.
+	return pushSegmentFull(t, client, streamID, -1, 0, true, data)
+}
+
+func pushSegmentFull(t *testing.T, client streamlinev1connect.PackagerServiceClient, streamID string, sequenceNumber int64, duration float64, isInit bool, data []byte) *connect.Response[streamlinev1.PushSegmentResponse] {
+	t.Helper()
 	ctx := context.Background()
 	stream := client.PushSegment(ctx)
 
-	// Send metadata first
+	// Send metadata first.
 	if err := stream.Send(&streamlinev1.PushSegmentRequest{
 		Payload: &streamlinev1.PushSegmentRequest_Metadata{
 			Metadata: &streamlinev1.SegmentMetadata{
 				StreamId:        streamID,
 				SequenceNumber:  sequenceNumber,
 				DurationSeconds: duration,
+				IsInitSegment:   isInit,
 			},
 		},
 	}); err != nil {
 		t.Fatalf("send metadata: %v", err)
 	}
 
-	// Send data in chunks (64KiB)
+	// Send data in chunks (64KiB).
 	const chunkSize = 64 * 1024
 	for offset := 0; offset < len(data); offset += chunkSize {
 		end := offset + chunkSize
@@ -81,54 +142,81 @@ func pushSegment(t *testing.T, client streamlinev1connect.PackagerServiceClient,
 }
 
 func TestReceiver_AcceptsSegment(t *testing.T) {
-	outputDir := t.TempDir()
-	client := newTestClient(t, outputDir)
+	store := newFakeStore()
+	client := newTestClient(t, store)
 
-	segmentData := []byte("fake segment data for testing")
+	segmentData := []byte("fake fMP4 segment data for testing")
 	response := pushSegment(t, client, "stream-1", 3, 6.0, segmentData)
 
 	if response.Msg.BytesReceived != int64(len(segmentData)) {
 		t.Errorf("expected %d bytes received, got %d", len(segmentData), response.Msg.BytesReceived)
 	}
 
-	// Verify file was written
-	segmentPath := filepath.Join(outputDir, "stream-1", "segment_00003.ts")
-	data, err := os.ReadFile(segmentPath)
-	if err != nil {
-		t.Fatalf("segment file not found: %v", err)
+	content, ok := store.get("stream-1/segment_00003.m4s")
+	if !ok {
+		t.Fatal("segment not found in store at expected key")
 	}
-	if string(data) != string(segmentData) {
-		t.Errorf("unexpected segment content: %s", string(data))
+	if !bytes.Equal(content, segmentData) {
+		t.Errorf("unexpected segment content: got %q, want %q", content, segmentData)
+	}
+}
+
+func TestReceiver_InitSegmentWrittenToCorrectKey(t *testing.T) {
+	store := newFakeStore()
+	client := newTestClient(t, store)
+
+	initData := []byte("fake fMP4 init segment data")
+	response := pushInitSegment(t, client, "stream-1", initData)
+
+	if response.Msg.BytesReceived != int64(len(initData)) {
+		t.Errorf("expected %d bytes received, got %d", len(initData), response.Msg.BytesReceived)
+	}
+
+	content, ok := store.get("stream-1/init.mp4")
+	if !ok {
+		t.Fatal("init segment not found in store at key stream-1/init.mp4")
+	}
+	if !bytes.Equal(content, initData) {
+		t.Errorf("unexpected init segment content: got %q, want %q", content, initData)
 	}
 }
 
 func TestReceiver_DeduplicatesSegment(t *testing.T) {
-	outputDir := t.TempDir()
-	client := newTestClient(t, outputDir)
+	store := newFakeStore()
+	client := newTestClient(t, store)
 
 	segmentData := []byte("fake segment data")
 
-	// Push same segment twice
-	for i := 0; i < 2; i++ {
-		pushSegment(t, client, "stream-1", 3, 6.0, segmentData)
-	}
+	// Push same segment twice.
+	pushSegment(t, client, "stream-1", 3, 6.0, segmentData)
+	pushSegment(t, client, "stream-1", 3, 6.0, segmentData)
 
-	// Should still have the original content (idempotent)
-	segmentPath := filepath.Join(outputDir, "stream-1", "segment_00003.ts")
-	info, err := os.Stat(segmentPath)
-	if err != nil {
-		t.Fatal(err)
+	// Only one object should exist in the store.
+	if store.count() != 1 {
+		t.Errorf("expected 1 object in store after dedup, got %d", store.count())
 	}
-	if info.Size() != int64(len(segmentData)) {
-		t.Errorf("unexpected file size: %d", info.Size())
+}
+
+func TestReceiver_DeduplicatesInitSegment(t *testing.T) {
+	store := newFakeStore()
+	client := newTestClient(t, store)
+
+	initData := []byte("init segment data")
+
+	// Push same init segment twice.
+	pushInitSegment(t, client, "stream-1", initData)
+	pushInitSegment(t, client, "stream-1", initData)
+
+	if store.count() != 1 {
+		t.Errorf("expected 1 object in store after init dedup, got %d", store.count())
 	}
 }
 
 func TestReceiver_RejectsMissingMetadata(t *testing.T) {
-	outputDir := t.TempDir()
-	client := newTestClient(t, outputDir)
+	store := newFakeStore()
+	client := newTestClient(t, store)
 
-	// Send chunk without metadata first
+	// Send chunk without metadata first.
 	stream := client.PushSegment(context.Background())
 	err := stream.Send(&streamlinev1.PushSegmentRequest{
 		Payload: &streamlinev1.PushSegmentRequest_Chunk{
@@ -148,35 +236,35 @@ func TestReceiver_RejectsMissingMetadata(t *testing.T) {
 	}
 }
 
-func TestNewReceiver_PanicsOnEmptyOutputDir(t *testing.T) {
+func TestNewReceiver_PanicsOnNilStore(t *testing.T) {
 	defer func() {
 		recovered := recover()
 		if recovered == nil {
-			t.Fatal("expected panic for empty OutputDir, but none occurred")
+			t.Fatal("expected panic for nil Store, but none occurred")
 		}
 		message, ok := recovered.(string)
 		if !ok {
 			t.Fatalf("expected string panic, got %T: %v", recovered, recovered)
 		}
-		const expectedMessage = "packager.ReceiverConfig: OutputDir must not be empty"
+		const expectedMessage = "packager.ReceiverConfig: Store must not be nil"
 		if message != expectedMessage {
 			t.Errorf("unexpected panic message:\n  got:  %s\n  want: %s", message, expectedMessage)
 		}
 	}()
 
 	packager.NewReceiver(packager.ReceiverConfig{
-		OutputDir: "",
-		Log:       zap.NewNop(),
+		Store: nil,
+		Log:   zap.NewNop(),
 	})
 }
 
 func TestNewReceiver_NilLogDefaultsToNop(t *testing.T) {
-	outputDir := t.TempDir()
+	store := newFakeStore()
 
 	// Create a receiver with nil Log to exercise the default nop-logger path.
 	receiver := packager.NewReceiver(packager.ReceiverConfig{
-		OutputDir: outputDir,
-		Log:       nil,
+		Store: store,
+		Log:   nil,
 	})
 
 	mux := http.NewServeMux()
@@ -197,8 +285,8 @@ func TestNewReceiver_NilLogDefaultsToNop(t *testing.T) {
 }
 
 func TestReceiver_EmptyStreamReturnsInvalidArgument(t *testing.T) {
-	outputDir := t.TempDir()
-	client := newTestClient(t, outputDir)
+	store := newFakeStore()
+	client := newTestClient(t, store)
 
 	// Open the stream, send nothing, and close immediately.
 	stream := client.PushSegment(context.Background())
@@ -213,50 +301,80 @@ func TestReceiver_EmptyStreamReturnsInvalidArgument(t *testing.T) {
 }
 
 func TestReceiver_CallsOnSegmentWritten(t *testing.T) {
-	outputDir := t.TempDir()
-
-	var calledStreamID string
-	var calledSegment packager.SegmentInfo
-	callCount := 0
-
-	receiver := packager.NewReceiver(packager.ReceiverConfig{
-		OutputDir: outputDir,
-		Log:       zap.NewNop(),
-		OnSegmentWritten: func(streamID string, segment packager.SegmentInfo) {
-			callCount++
-			calledStreamID = streamID
-			calledSegment = segment
+	tests := []struct {
+		name           string
+		streamID       string
+		sequenceNumber int64
+		duration       float64
+		isInit         bool
+		wantFilename   string
+	}{
+		{
+			name:           "regular segment",
+			streamID:       "stream-cb",
+			sequenceNumber: 7,
+			duration:       5.5,
+			isInit:         false,
+			wantFilename:   "segment_00007.m4s",
 		},
-	})
-	client := newClientForReceiver(t, receiver)
+		{
+			name:           "init segment",
+			streamID:       "stream-cb-init",
+			sequenceNumber: -1,
+			duration:       0,
+			isInit:         true,
+			wantFilename:   "init.mp4",
+		},
+	}
 
-	segmentData := []byte("callback test data")
-	pushSegment(t, client, "stream-cb", 7, 5.5, segmentData)
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			store := newFakeStore()
 
-	if callCount != 1 {
-		t.Fatalf("expected OnSegmentWritten called once, got %d", callCount)
-	}
-	if calledStreamID != "stream-cb" {
-		t.Errorf("expected streamID %q, got %q", "stream-cb", calledStreamID)
-	}
-	if calledSegment.SequenceNumber != 7 {
-		t.Errorf("expected sequence 7, got %d", calledSegment.SequenceNumber)
-	}
-	if calledSegment.DurationSeconds != 5.5 {
-		t.Errorf("expected duration 5.5, got %f", calledSegment.DurationSeconds)
-	}
-	if calledSegment.Filename != "segment_00007.ts" {
-		t.Errorf("expected filename %q, got %q", "segment_00007.ts", calledSegment.Filename)
+			var calledStreamID string
+			var calledSegment packager.SegmentInfo
+			callCount := 0
+
+			receiver := packager.NewReceiver(packager.ReceiverConfig{
+				Store: store,
+				Log:   zap.NewNop(),
+				OnSegmentWritten: func(streamID string, segment packager.SegmentInfo) {
+					callCount++
+					calledStreamID = streamID
+					calledSegment = segment
+				},
+			})
+			client := newClientForReceiver(t, receiver)
+
+			segmentData := []byte("callback test data")
+			pushSegmentFull(t, client, testCase.streamID, testCase.sequenceNumber, testCase.duration, testCase.isInit, segmentData)
+
+			if callCount != 1 {
+				t.Fatalf("expected OnSegmentWritten called once, got %d", callCount)
+			}
+			if calledStreamID != testCase.streamID {
+				t.Errorf("expected streamID %q, got %q", testCase.streamID, calledStreamID)
+			}
+			if calledSegment.SequenceNumber != testCase.sequenceNumber {
+				t.Errorf("expected sequence %d, got %d", testCase.sequenceNumber, calledSegment.SequenceNumber)
+			}
+			if calledSegment.DurationSeconds != testCase.duration {
+				t.Errorf("expected duration %f, got %f", testCase.duration, calledSegment.DurationSeconds)
+			}
+			if calledSegment.Filename != testCase.wantFilename {
+				t.Errorf("expected filename %q, got %q", testCase.wantFilename, calledSegment.Filename)
+			}
+		})
 	}
 }
 
 func TestReceiver_OnSegmentWrittenNotCalledForDuplicate(t *testing.T) {
-	outputDir := t.TempDir()
+	store := newFakeStore()
 
 	callCount := 0
 	receiver := packager.NewReceiver(packager.ReceiverConfig{
-		OutputDir: outputDir,
-		Log:       zap.NewNop(),
+		Store: store,
+		Log:   zap.NewNop(),
 		OnSegmentWritten: func(streamID string, segment packager.SegmentInfo) {
 			callCount++
 		},
@@ -265,7 +383,7 @@ func TestReceiver_OnSegmentWrittenNotCalledForDuplicate(t *testing.T) {
 
 	segmentData := []byte("dedup callback test")
 
-	// Push same segment twice
+	// Push same segment twice.
 	pushSegment(t, client, "stream-dedup", 1, 6.0, segmentData)
 	pushSegment(t, client, "stream-dedup", 1, 6.0, segmentData)
 
@@ -274,104 +392,11 @@ func TestReceiver_OnSegmentWrittenNotCalledForDuplicate(t *testing.T) {
 	}
 }
 
-func TestReceiver_CreateStreamDirectoryFails(t *testing.T) {
-	outputDir := t.TempDir()
-
-	// Place a regular file where the stream directory would be created.
-	// MkdirAll will fail because it can't create a directory over an existing file.
-	blockingFilePath := filepath.Join(outputDir, "stream-blocked")
-	if err := os.WriteFile(blockingFilePath, []byte("blocker"), 0o644); err != nil {
-		t.Fatalf("create blocking file: %v", err)
-	}
-
-	client := newTestClient(t, outputDir)
-
-	stream := client.PushSegment(context.Background())
-	if err := stream.Send(&streamlinev1.PushSegmentRequest{
-		Payload: &streamlinev1.PushSegmentRequest_Metadata{
-			Metadata: &streamlinev1.SegmentMetadata{
-				StreamId:        "stream-blocked",
-				SequenceNumber:  1,
-				DurationSeconds: 6.0,
-			},
-		},
-	}); err != nil {
-		t.Fatalf("send metadata: %v", err)
-	}
-	if err := stream.Send(&streamlinev1.PushSegmentRequest{
-		Payload: &streamlinev1.PushSegmentRequest_Chunk{
-			Chunk: []byte("segment data"),
-		},
-	}); err != nil {
-		t.Fatalf("send chunk: %v", err)
-	}
-
-	_, err := stream.CloseAndReceive()
-	if err == nil {
-		t.Fatal("expected error when stream directory creation fails, got nil")
-	}
-	if connect.CodeOf(err) != connect.CodeInternal {
-		t.Errorf("expected CodeInternal, got %v", connect.CodeOf(err))
-	}
-	if !strings.Contains(err.Error(), "create stream directory") {
-		t.Errorf("expected error about creating stream directory, got: %v", err)
-	}
-}
-
-func TestReceiver_ReadOnlyOutputDirFailsTempFileCreation(t *testing.T) {
-	outputDir := t.TempDir()
-
-	// Pre-create the stream directory, then make it read-only so temp file creation fails.
-	streamDir := filepath.Join(outputDir, "stream-readonly")
-	if err := os.MkdirAll(streamDir, 0o755); err != nil {
-		t.Fatalf("create stream dir: %v", err)
-	}
-	if err := os.Chmod(streamDir, 0o444); err != nil {
-		t.Fatalf("chmod stream dir: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chmod(streamDir, 0o755)
-	})
-
-	client := newTestClient(t, outputDir)
-
-	stream := client.PushSegment(context.Background())
-	if err := stream.Send(&streamlinev1.PushSegmentRequest{
-		Payload: &streamlinev1.PushSegmentRequest_Metadata{
-			Metadata: &streamlinev1.SegmentMetadata{
-				StreamId:        "stream-readonly",
-				SequenceNumber:  1,
-				DurationSeconds: 6.0,
-			},
-		},
-	}); err != nil {
-		t.Fatalf("send metadata: %v", err)
-	}
-	if err := stream.Send(&streamlinev1.PushSegmentRequest{
-		Payload: &streamlinev1.PushSegmentRequest_Chunk{
-			Chunk: []byte("segment data"),
-		},
-	}); err != nil {
-		t.Fatalf("send chunk: %v", err)
-	}
-
-	_, err := stream.CloseAndReceive()
-	if err == nil {
-		t.Fatal("expected error when temp file creation fails, got nil")
-	}
-	if connect.CodeOf(err) != connect.CodeInternal {
-		t.Errorf("expected CodeInternal, got %v", connect.CodeOf(err))
-	}
-	if !strings.Contains(err.Error(), "create temp file") {
-		t.Errorf("expected error about creating temp file, got: %v", err)
-	}
-}
-
 func TestReceiver_LargeSegmentChunked(t *testing.T) {
-	outputDir := t.TempDir()
-	client := newTestClient(t, outputDir)
+	store := newFakeStore()
+	client := newTestClient(t, store)
 
-	// Create a segment larger than one chunk (64KiB)
+	// Create a segment larger than one chunk (64KiB).
 	segmentData := make([]byte, 200*1024) // 200KiB
 	for i := range segmentData {
 		segmentData[i] = byte(i % 256)
@@ -383,13 +408,11 @@ func TestReceiver_LargeSegmentChunked(t *testing.T) {
 		t.Errorf("expected %d bytes received, got %d", len(segmentData), response.Msg.BytesReceived)
 	}
 
-	// Verify file content matches
-	segmentPath := filepath.Join(outputDir, "stream-1", "segment_00001.ts")
-	data, err := os.ReadFile(segmentPath)
-	if err != nil {
-		t.Fatalf("segment file not found: %v", err)
+	content, ok := store.get("stream-1/segment_00001.m4s")
+	if !ok {
+		t.Fatal("segment not found in store")
 	}
-	if !bytes.Equal(data, segmentData) {
-		t.Fatalf("segment content mismatch: expected %d bytes, got %d bytes", len(segmentData), len(data))
+	if !bytes.Equal(content, segmentData) {
+		t.Fatalf("segment content mismatch: expected %d bytes, got %d bytes", len(segmentData), len(content))
 	}
 }

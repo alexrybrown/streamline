@@ -1,9 +1,9 @@
 package packager
 
 import (
+	"bytes"
+	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -12,15 +12,11 @@ import (
 
 const (
 	// hlsVersion is the HLS protocol version written to playlists.
-	// Version 3 supports EXTINF with decimal durations (RFC 8216 Section 7).
-	hlsVersion = 3
+	// Version 7 is required for EXT-X-MAP support (RFC 8216 Section 7).
+	hlsVersion = 7
 
 	// playlistFilename is the name of the HLS playlist file within each stream directory.
 	playlistFilename = "stream.m3u8"
-
-	// playlistFileMode is the permission for temp playlist files before atomic rename.
-	// Owner-only read/write; the HTTP file server runs in the same process.
-	playlistFileMode = 0o600
 )
 
 // SegmentInfo describes a segment for the playlist.
@@ -32,8 +28,8 @@ type SegmentInfo struct {
 
 // ManifestGeneratorConfig holds configuration for the ManifestGenerator.
 type ManifestGeneratorConfig struct {
-	// OutputDir is the base directory for stream subdirectories and playlists.
-	OutputDir string
+	// Store is the object store used to write playlist files.
+	Store segmentStore
 	// TargetDuration is the EXT-X-TARGETDURATION value in seconds.
 	// Must be >= the rounded-up duration of any segment.
 	TargetDuration int
@@ -45,7 +41,7 @@ type ManifestGeneratorConfig struct {
 
 // ManifestGenerator creates and updates HLS playlists as segments arrive.
 type ManifestGenerator struct {
-	outputDir      string
+	store          segmentStore
 	targetDuration int
 	windowSize     int
 	log            *zap.Logger
@@ -55,10 +51,10 @@ type ManifestGenerator struct {
 }
 
 // NewManifestGenerator creates a new ManifestGenerator with the given configuration.
-// OutputDir must be non-empty. A nil Log defaults to a no-op logger.
+// Store must not be nil. A nil Log defaults to a no-op logger.
 func NewManifestGenerator(cfg ManifestGeneratorConfig) *ManifestGenerator {
-	if cfg.OutputDir == "" {
-		panic("packager.ManifestGeneratorConfig: OutputDir must not be empty")
+	if cfg.Store == nil {
+		panic("packager.ManifestGeneratorConfig: Store must not be nil")
 	}
 	if cfg.TargetDuration <= 0 {
 		panic("packager.ManifestGeneratorConfig: TargetDuration must be positive")
@@ -70,7 +66,7 @@ func NewManifestGenerator(cfg ManifestGeneratorConfig) *ManifestGenerator {
 		cfg.Log = zap.NewNop()
 	}
 	return &ManifestGenerator{
-		outputDir:      cfg.OutputDir,
+		store:          cfg.Store,
 		targetDuration: cfg.TargetDuration,
 		windowSize:     cfg.WindowSize,
 		log:            cfg.Log.Named("manifest"),
@@ -78,9 +74,10 @@ func NewManifestGenerator(cfg ManifestGeneratorConfig) *ManifestGenerator {
 	}
 }
 
-// AddSegment appends a segment to the stream's playlist and regenerates the manifest file.
-// The sliding window removes the oldest segments when the window exceeds WindowSize.
-func (generator *ManifestGenerator) AddSegment(streamID string, segment SegmentInfo) error {
+// AddSegment appends a segment to the stream's playlist and regenerates the manifest
+// in object storage. The sliding window removes the oldest segments when the window
+// exceeds WindowSize.
+func (generator *ManifestGenerator) AddSegment(ctx context.Context, streamID string, segment SegmentInfo) error {
 	log := generator.log.With(
 		zap.String("method", "AddSegment"),
 		zap.String("streamID", streamID),
@@ -102,7 +99,7 @@ func (generator *ManifestGenerator) AddSegment(streamID string, segment SegmentI
 		zap.Int("windowSegments", len(window)),
 	)
 
-	return generator.writePlaylist(streamID)
+	return generator.writePlaylist(ctx, streamID)
 }
 
 // ResetStream clears the segment window for the given stream, so the next
@@ -119,9 +116,9 @@ func (generator *ManifestGenerator) ResetStream(streamID string) {
 	)
 }
 
-// writePlaylist writes the M3U8 playlist for the given stream using atomic rename.
+// writePlaylist builds the M3U8 playlist string and writes it to object storage.
 // Caller must hold generator.mu.
-func (generator *ManifestGenerator) writePlaylist(streamID string) error {
+func (generator *ManifestGenerator) writePlaylist(ctx context.Context, streamID string) error {
 	segments := generator.segments[streamID]
 	if len(segments) == 0 {
 		return nil
@@ -132,26 +129,19 @@ func (generator *ManifestGenerator) writePlaylist(streamID string) error {
 	fmt.Fprintf(&builder, "#EXT-X-VERSION:%d\n", hlsVersion)
 	fmt.Fprintf(&builder, "#EXT-X-TARGETDURATION:%d\n", generator.targetDuration)
 	fmt.Fprintf(&builder, "#EXT-X-MEDIA-SEQUENCE:%d\n", segments[0].SequenceNumber)
+	fmt.Fprintf(&builder, "#EXT-X-MAP:URI=%q\n", initSegmentFilename)
 	fmt.Fprintf(&builder, "\n")
 
 	for _, segment := range segments {
 		fmt.Fprintf(&builder, "#EXTINF:%.3f,\n%s\n", segment.DurationSeconds, segment.Filename)
 	}
 
-	streamDir := filepath.Join(generator.outputDir, streamID)
-	if err := os.MkdirAll(streamDir, 0o750); err != nil {
-		return fmt.Errorf("create stream directory: %w", err)
-	}
+	content := builder.String()
+	key := streamID + "/" + playlistFilename
+	data := bytes.NewReader([]byte(content))
 
-	// Atomic write: write to temp file, then rename to avoid serving partial playlists.
-	finalPath := filepath.Join(streamDir, playlistFilename)
-	tempPath := finalPath + tempFileSuffix
-
-	if err := os.WriteFile(tempPath, []byte(builder.String()), playlistFileMode); err != nil {
-		return fmt.Errorf("write temp playlist: %w", err)
-	}
-	if err := os.Rename(tempPath, finalPath); err != nil {
-		return fmt.Errorf("rename temp playlist to final: %w", err)
+	if err := generator.store.PutObject(ctx, key, data, int64(len(content))); err != nil {
+		return fmt.Errorf("write playlist to store: %w", err)
 	}
 
 	return nil

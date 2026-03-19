@@ -54,6 +54,12 @@ func (store *fakeStore) GetObject(_ context.Context, key string) (io.ReadCloser,
 	return io.NopCloser(bytes.NewReader(content)), nil
 }
 
+func (store *fakeStore) put(key string, data []byte) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.objects[key] = data
+}
+
 func (store *fakeStore) get(key string) ([]byte, bool) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -85,6 +91,7 @@ func newTestClient(t *testing.T, store *fakeStore) streamlinev1connect.PackagerS
 		Store: store,
 		Log:   zap.NewNop(),
 	})
+	t.Cleanup(receiver.Stop)
 	return newClientForReceiver(t, receiver)
 }
 
@@ -266,6 +273,7 @@ func TestNewReceiver_NilLogDefaultsToNop(t *testing.T) {
 		Store: store,
 		Log:   nil,
 	})
+	t.Cleanup(receiver.Stop)
 
 	mux := http.NewServeMux()
 	path, handler := streamlinev1connect.NewPackagerServiceHandler(receiver)
@@ -301,70 +309,69 @@ func TestReceiver_EmptyStreamReturnsInvalidArgument(t *testing.T) {
 }
 
 func TestReceiver_CallsOnSegmentWritten(t *testing.T) {
-	tests := []struct {
-		name           string
-		streamID       string
-		sequenceNumber int64
-		duration       float64
-		isInit         bool
-		wantFilename   string
-	}{
-		{
-			name:           "regular segment",
-			streamID:       "stream-cb",
-			sequenceNumber: 7,
-			duration:       5.5,
-			isInit:         false,
-			wantFilename:   "segment_00007.m4s",
+	store := newFakeStore()
+
+	var calledStreamID string
+	var calledSegment packager.SegmentInfo
+	callCount := 0
+
+	receiver := packager.NewReceiver(packager.ReceiverConfig{
+		Store: store,
+		Log:   zap.NewNop(),
+		OnSegmentWritten: func(streamID string, segment packager.SegmentInfo) {
+			callCount++
+			calledStreamID = streamID
+			calledSegment = segment
 		},
-		{
-			name:           "init segment",
-			streamID:       "stream-cb-init",
-			sequenceNumber: -1,
-			duration:       0,
-			isInit:         true,
-			wantFilename:   "init.mp4",
+	})
+	t.Cleanup(receiver.Stop)
+	client := newClientForReceiver(t, receiver)
+
+	segmentData := []byte("callback test data")
+	pushSegment(t, client, "stream-cb", 7, 5.5, segmentData)
+
+	if callCount != 1 {
+		t.Fatalf("expected OnSegmentWritten called once, got %d", callCount)
+	}
+	if calledStreamID != "stream-cb" {
+		t.Errorf("expected streamID %q, got %q", "stream-cb", calledStreamID)
+	}
+	if calledSegment.SequenceNumber != 7 {
+		t.Errorf("expected sequence 7, got %d", calledSegment.SequenceNumber)
+	}
+	if calledSegment.DurationSeconds != 5.5 {
+		t.Errorf("expected duration 5.5, got %f", calledSegment.DurationSeconds)
+	}
+	if calledSegment.Filename != "segment_00007.m4s" {
+		t.Errorf("expected filename %q, got %q", "segment_00007.m4s", calledSegment.Filename)
+	}
+}
+
+func TestReceiver_InitSegmentSkipsCallback(t *testing.T) {
+	store := newFakeStore()
+	callCount := 0
+
+	receiver := packager.NewReceiver(packager.ReceiverConfig{
+		Store: store,
+		Log:   zap.NewNop(),
+		OnSegmentWritten: func(_ string, _ packager.SegmentInfo) {
+			callCount++
 		},
+	})
+	t.Cleanup(receiver.Stop)
+	client := newClientForReceiver(t, receiver)
+
+	// Init segments should be written to the store but not trigger the callback.
+	pushInitSegment(t, client, "stream-init-cb", []byte("init data"))
+
+	if callCount != 0 {
+		t.Errorf("expected OnSegmentWritten not called for init segment, got %d calls", callCount)
 	}
 
-	for _, testCase := range tests {
-		t.Run(testCase.name, func(t *testing.T) {
-			store := newFakeStore()
-
-			var calledStreamID string
-			var calledSegment packager.SegmentInfo
-			callCount := 0
-
-			receiver := packager.NewReceiver(packager.ReceiverConfig{
-				Store: store,
-				Log:   zap.NewNop(),
-				OnSegmentWritten: func(streamID string, segment packager.SegmentInfo) {
-					callCount++
-					calledStreamID = streamID
-					calledSegment = segment
-				},
-			})
-			client := newClientForReceiver(t, receiver)
-
-			segmentData := []byte("callback test data")
-			pushSegmentFull(t, client, testCase.streamID, testCase.sequenceNumber, testCase.duration, testCase.isInit, segmentData)
-
-			if callCount != 1 {
-				t.Fatalf("expected OnSegmentWritten called once, got %d", callCount)
-			}
-			if calledStreamID != testCase.streamID {
-				t.Errorf("expected streamID %q, got %q", testCase.streamID, calledStreamID)
-			}
-			if calledSegment.SequenceNumber != testCase.sequenceNumber {
-				t.Errorf("expected sequence %d, got %d", testCase.sequenceNumber, calledSegment.SequenceNumber)
-			}
-			if calledSegment.DurationSeconds != testCase.duration {
-				t.Errorf("expected duration %f, got %f", testCase.duration, calledSegment.DurationSeconds)
-			}
-			if calledSegment.Filename != testCase.wantFilename {
-				t.Errorf("expected filename %q, got %q", testCase.wantFilename, calledSegment.Filename)
-			}
-		})
+	// Verify the init segment was still written to the store.
+	_, ok := store.get("stream-init-cb/init.mp4")
+	if !ok {
+		t.Error("init segment not found in store despite callback skip")
 	}
 }
 
@@ -379,6 +386,7 @@ func TestReceiver_OnSegmentWrittenNotCalledForDuplicate(t *testing.T) {
 			callCount++
 		},
 	})
+	t.Cleanup(receiver.Stop)
 	client := newClientForReceiver(t, receiver)
 
 	segmentData := []byte("dedup callback test")

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"path/filepath"
+	"path"
+	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -32,14 +35,48 @@ const (
 	// requests to complete during graceful shutdown.
 	httpShutdownTimeout = 10 * time.Second
 
+	// manifestWriteTimeout is the maximum time allowed for writing a manifest
+	// to object storage. Prevents indefinite blocking on store issues.
+	manifestWriteTimeout = 5 * time.Second
+
 	// corsMaxAgeSeconds is the max age for CORS preflight cache.
 	// 2 hours balances reducing preflight requests with allowing config changes.
 	corsMaxAgeSeconds = 7200
+
+	// hlsGetObjectTimeout is the maximum time allowed for reading an object
+	// from the store when serving HLS content over HTTP.
+	hlsGetObjectTimeout = 5 * time.Second
+
+	// contentTypeManifest is the MIME type for HLS playlists per Apple's HLS spec.
+	contentTypeManifest = "application/vnd.apple.mpegurl"
+	// contentTypeMP4 is the MIME type for MP4 init segments.
+	contentTypeMP4 = "video/mp4"
+	// contentTypeM4S is the MIME type for CMAF/fMP4 media segments (ISO BMFF).
+	contentTypeM4S = "video/iso.segment"
+
+	// cacheControlManifest prevents caching of live playlists that change every segment.
+	cacheControlManifest = "no-cache, no-store"
+	// cacheControlInitSegment allows long caching since init segments rarely change.
+	// 86400 seconds = 24 hours.
+	cacheControlInitSegment = "max-age=86400"
+	// cacheControlMediaSegment allows moderate caching since segments are immutable once written.
+	// 3600 seconds = 1 hour.
+	cacheControlMediaSegment = "max-age=3600"
+)
+
+// hlsExtension classifies file extensions for HLS content types and caching.
+type hlsExtension string
+
+const (
+	hlsExtensionManifest hlsExtension = ".m3u8"
+	hlsExtensionInit     hlsExtension = ".mp4"
+	hlsExtensionMedia    hlsExtension = ".m4s"
 )
 
 // ServiceConfig holds configuration for the packager Service.
 type ServiceConfig struct {
-	// OutputDir is the base directory for HLS playlists served by the file server.
+	// OutputDir is the base directory for local segment processing.
+	// HLS content is served from the object store, not the filesystem.
 	OutputDir string
 	// Store is the object storage backend for segment and manifest writes.
 	Store segmentStore
@@ -63,8 +100,8 @@ type Service struct {
 	receiver       *Receiver
 	manifest       *ManifestGenerator
 	publisher      publisher
+	store          segmentStore
 	log            *zap.Logger
-	outputDir      string
 	allowedOrigins []string
 }
 
@@ -105,8 +142,8 @@ func NewService(cfg ServiceConfig) *Service {
 	service := &Service{
 		manifest:       manifest,
 		publisher:      cfg.Publisher,
+		store:          cfg.Store,
 		log:            log,
-		outputDir:      cfg.OutputDir,
 		allowedOrigins: cfg.AllowedOrigins,
 	}
 
@@ -137,7 +174,9 @@ func (service *Service) ResetStream(streamID string) {
 }
 
 // onSegmentWritten is the callback invoked after the receiver writes a segment.
-// It updates the HLS manifest and publishes a SegmentAvailable event to Kafka.
+// It updates the HLS manifest and publishes a SegmentAvailable event to Kafka
+// concurrently. Both operations are independent and must complete before the
+// callback returns. Errors are logged but do not prevent the other operation.
 func (service *Service) onSegmentWritten(streamID string, segment SegmentInfo) {
 	log := service.log.With(
 		zap.String("method", "onSegmentWritten"),
@@ -145,15 +184,8 @@ func (service *Service) onSegmentWritten(streamID string, segment SegmentInfo) {
 		zap.Int64("sequenceNumber", segment.SequenceNumber),
 	)
 
-	manifestCtx, manifestCancel := context.WithTimeout(context.Background(), kafkaPublishTimeout)
-	defer manifestCancel()
-
-	if err := service.manifest.AddSegment(manifestCtx, streamID, segment); err != nil {
-		log.Error("failed to update manifest", zap.Error(err))
-		return
-	}
-
-	playlistPath := filepath.Join(streamID, playlistFilename)
+	// Marshal the Kafka event synchronously — it's CPU-only and fast.
+	playlistPath := streamID + "/" + playlistFilename
 
 	event := &streamlinev1.SegmentAvailable{
 		StreamId:       streamID,
@@ -168,19 +200,39 @@ func (service *Service) onSegmentWritten(streamID string, segment SegmentInfo) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), kafkaPublishTimeout)
-	defer cancel()
+	// Run manifest update and Kafka publish concurrently. Both use
+	// context.Background() because this callback must complete even if the
+	// client disconnects — the segment is already stored.
+	var waitGroup sync.WaitGroup
+	waitGroup.Add(2) //nolint:mnd // two concurrent operations: manifest + publish
 
-	if err := service.publisher.Publish(ctx, streamID, eventBytes); err != nil {
-		log.Error("failed to publish SegmentAvailable event", zap.Error(err))
-		return
-	}
+	go func() {
+		defer waitGroup.Done()
+		manifestCtx, manifestCancel := context.WithTimeout(context.Background(), manifestWriteTimeout)
+		defer manifestCancel()
 
-	log.Info("segment available event published")
+		if manifestErr := service.manifest.AddSegment(manifestCtx, streamID, segment); manifestErr != nil {
+			log.Error("failed to update manifest", zap.Error(manifestErr))
+		}
+	}()
+
+	go func() {
+		defer waitGroup.Done()
+		publishCtx, publishCancel := context.WithTimeout(context.Background(), kafkaPublishTimeout)
+		defer publishCancel()
+
+		if publishErr := service.publisher.Publish(publishCtx, streamID, eventBytes); publishErr != nil {
+			log.Error("failed to publish SegmentAvailable event", zap.Error(publishErr))
+			return
+		}
+		log.Info("segment available event published")
+	}()
+
+	waitGroup.Wait()
 }
 
 // Handler returns an HTTP handler that serves the ConnectRPC packager service,
-// gRPC server reflection (v1 and v1alpha), HLS file server, and CORS middleware.
+// gRPC server reflection (v1 and v1alpha), HLS proxy (from object store), and CORS middleware.
 func (service *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -195,10 +247,78 @@ func (service *Service) Handler() http.Handler {
 	reflectPathV1Alpha, reflectHandlerV1Alpha := grpcreflect.NewHandlerV1Alpha(reflector)
 	mux.Handle(reflectPathV1Alpha, reflectHandlerV1Alpha)
 
-	fileServer := http.StripPrefix(hlsServePath, http.FileServer(http.Dir(service.outputDir)))
-	mux.Handle(hlsServePath, fileServer)
+	mux.Handle(hlsServePath, http.HandlerFunc(service.serveHLS))
 
 	return service.withCORS(mux)
+}
+
+// serveHLS proxies HLS content from the object store. It parses the stream ID
+// and filename from the URL path, reads the object, and sets Content-Type and
+// Cache-Control headers based on the file extension.
+func (service *Service) serveHLS(w http.ResponseWriter, request *http.Request) {
+	log := service.log.With(zap.String("method", "serveHLS"))
+
+	// Strip the "/hls/" prefix and parse "streamID/filename".
+	relativePath := strings.TrimPrefix(request.URL.Path, hlsServePath)
+	streamID, filename := path.Split(relativePath)
+	streamID = strings.TrimSuffix(streamID, "/")
+
+	if streamID == "" || filename == "" {
+		http.Error(w, "bad request: path must be /hls/{streamID}/{filename}", http.StatusBadRequest)
+		return
+	}
+
+	objectKey := streamID + "/" + filename
+	extension := hlsExtension(path.Ext(filename))
+
+	// Reject unsupported file extensions before hitting the store.
+	var contentType, cacheControl string
+	switch extension {
+	case hlsExtensionManifest:
+		contentType = contentTypeManifest
+		cacheControl = cacheControlManifest
+	case hlsExtensionInit:
+		contentType = contentTypeMP4
+		cacheControl = cacheControlInitSegment
+	case hlsExtensionMedia:
+		contentType = contentTypeM4S
+		cacheControl = cacheControlMediaSegment
+	default:
+		http.Error(w, "bad request: unsupported file extension", http.StatusBadRequest)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(request.Context(), hlsGetObjectTimeout)
+	defer cancel()
+
+	reader, err := service.store.GetObject(ctx, objectKey)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			log.Error("store request failed",
+				zap.String("key", objectKey),
+				zap.Error(err),
+			)
+			http.Error(w, "bad gateway: upstream store timeout", http.StatusBadGateway)
+			return
+		}
+		log.Debug("object not found",
+			zap.String("key", objectKey),
+			zap.Error(err),
+		)
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	defer func() { _ = reader.Close() }()
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+
+	if _, err := io.Copy(w, reader); err != nil {
+		log.Error("failed to write response body",
+			zap.String("key", objectKey),
+			zap.Error(err),
+		)
+	}
 }
 
 // withCORS wraps an HTTP handler with CORS middleware configured for ConnectRPC
@@ -265,7 +385,9 @@ func (service *Service) Run(ctx context.Context, address string) error {
 	return nil
 }
 
-// Close releases resources held by the service, including the Kafka publisher.
+// Close releases resources held by the service, including the Kafka publisher
+// and the receiver's background eviction goroutine.
 func (service *Service) Close() {
+	service.receiver.Stop()
 	service.publisher.Close()
 }

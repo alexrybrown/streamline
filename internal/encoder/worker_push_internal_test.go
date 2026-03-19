@@ -6,11 +6,13 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+
+	"github.com/alexrybrown/streamline/internal/kafkatest"
 )
 
 func TestPublishSegment_PushSucceeds_ThenPublishesKafkaEvent(t *testing.T) {
 	pusher := &TestSegmentPusher{}
-	segmentSpy := &spyPublisher{}
+	segmentSpy := &kafkatest.SpyPublisher{}
 
 	const segmentDurationSeconds = 4
 
@@ -21,7 +23,7 @@ func TestPublishSegment_PushSucceeds_ThenPublishesKafkaEvent(t *testing.T) {
 			FFmpeg:   FFmpegConfig{SegmentDurationS: segmentDurationSeconds},
 			Log:      zap.NewNop(),
 		},
-		&spyPublisher{}, // heartbeat publisher (unused)
+		&kafkatest.SpyPublisher{}, // heartbeat publisher (unused)
 		segmentSpy,
 		pusher,
 		noopFactory,
@@ -51,12 +53,12 @@ func TestPublishSegment_PushSucceeds_ThenPublishesKafkaEvent(t *testing.T) {
 	}
 
 	// Verify Kafka publish was also called.
-	kafkaCalls := segmentSpy.getCalls()
+	kafkaCalls := segmentSpy.Calls()
 	if len(kafkaCalls) != 1 {
 		t.Fatalf("expected 1 Kafka publish call, got %d", len(kafkaCalls))
 	}
-	if kafkaCalls[0].key != "s-push" {
-		t.Errorf("Kafka publish key = %q, want %q", kafkaCalls[0].key, "s-push")
+	if kafkaCalls[0].Key != "s-push" {
+		t.Errorf("Kafka publish key = %q, want %q", kafkaCalls[0].Key, "s-push")
 	}
 }
 
@@ -64,7 +66,7 @@ func TestPublishSegment_PushFails_SkipsKafkaPublish(t *testing.T) {
 	pusher := &TestSegmentPusher{
 		ReturnErr: errors.New("packager unavailable"),
 	}
-	segmentSpy := &spyPublisher{}
+	segmentSpy := &kafkatest.SpyPublisher{}
 
 	worker := NewTestWorkerWithPusher(
 		WorkerConfig{
@@ -73,7 +75,7 @@ func TestPublishSegment_PushFails_SkipsKafkaPublish(t *testing.T) {
 			FFmpeg:   FFmpegConfig{SegmentDurationS: 4},
 			Log:      zap.NewNop(),
 		},
-		&spyPublisher{},
+		&kafkatest.SpyPublisher{},
 		segmentSpy,
 		pusher,
 		noopFactory,
@@ -93,14 +95,14 @@ func TestPublishSegment_PushFails_SkipsKafkaPublish(t *testing.T) {
 	}
 
 	// Verify Kafka publish was NOT called.
-	kafkaCalls := segmentSpy.getCalls()
+	kafkaCalls := segmentSpy.Calls()
 	if len(kafkaCalls) != 0 {
 		t.Fatalf("expected 0 Kafka publish calls after push failure, got %d", len(kafkaCalls))
 	}
 }
 
 func TestPublishSegment_NilPusher_StillPublishesKafkaEvent(t *testing.T) {
-	segmentSpy := &spyPublisher{}
+	segmentSpy := &kafkatest.SpyPublisher{}
 
 	// Use NewTestWorker (no pusher) to get a worker with nil segmentPusher.
 	worker := NewTestWorker(
@@ -109,7 +111,7 @@ func TestPublishSegment_NilPusher_StillPublishesKafkaEvent(t *testing.T) {
 			StreamID: "s-nopush",
 			Log:      zap.NewNop(),
 		},
-		&spyPublisher{},
+		&kafkatest.SpyPublisher{},
 		segmentSpy,
 		noopFactory,
 	)
@@ -123,11 +125,11 @@ func TestPublishSegment_NilPusher_StillPublishesKafkaEvent(t *testing.T) {
 	worker.publishSegment(context.Background(), segment)
 
 	// Verify Kafka publish still happened despite no pusher.
-	kafkaCalls := segmentSpy.getCalls()
+	kafkaCalls := segmentSpy.Calls()
 	if len(kafkaCalls) != 1 {
 		t.Fatalf("expected 1 Kafka publish call, got %d", len(kafkaCalls))
 	}
-	if kafkaCalls[0].key != "s-nopush" {
-		t.Errorf("Kafka publish key = %q, want %q", kafkaCalls[0].key, "s-nopush")
+	if kafkaCalls[0].Key != "s-nopush" {
+		t.Errorf("Kafka publish key = %q, want %q", kafkaCalls[0].Key, "s-nopush")
 	}
 }

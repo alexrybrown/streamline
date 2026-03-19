@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	streamlinev1 "github.com/alexrybrown/streamline/gen/go/streamline/v1"
+	"github.com/alexrybrown/streamline/internal/kafkatest"
 	"github.com/alexrybrown/streamline/internal/manager"
 )
 
@@ -414,46 +415,10 @@ func TestService_StopStream_Pipeline(t *testing.T) {
 	}
 }
 
-// spyPublisher records messages published through it.
-type spyPublisher struct {
-	mu       sync.Mutex
-	messages []publishedMessage
-}
-
-type publishedMessage struct {
-	key   string
-	value []byte
-}
-
-var _ manager.Publisher = (*spyPublisher)(nil)
-
-func (publisher *spyPublisher) Publish(_ context.Context, key string, value []byte) error {
-	publisher.mu.Lock()
-	defer publisher.mu.Unlock()
-	publisher.messages = append(publisher.messages, publishedMessage{key: key, value: value})
-	return nil
-}
-
-func (publisher *spyPublisher) Close() {}
-
-func (publisher *spyPublisher) getMessages() []publishedMessage {
-	publisher.mu.Lock()
-	defer publisher.mu.Unlock()
-	result := make([]publishedMessage, len(publisher.messages))
-	copy(result, publisher.messages)
-	return result
-}
-
-func (publisher *spyPublisher) clear() {
-	publisher.mu.Lock()
-	defer publisher.mu.Unlock()
-	publisher.messages = nil
-}
-
 func TestService_StartStream_PublishesEvent(t *testing.T) {
 	store := newFakeStore()
 	pipeline := newFakePipeline()
-	pub := &spyPublisher{}
+	pub := &kafkatest.SpyPublisher{}
 
 	service := manager.NewService(manager.ServiceConfig{
 		Store:     store,
@@ -472,12 +437,12 @@ func TestService_StartStream_PublishesEvent(t *testing.T) {
 	require.NoError(t, err)
 
 	streamID := response.Msg.GetStream().GetId()
-	messages := pub.getMessages()
+	messages := pub.Calls()
 	require.Len(t, messages, 1, "should publish one StreamStateChanged event")
-	assert.Equal(t, streamID, messages[0].key)
+	assert.Equal(t, streamID, messages[0].Key)
 
 	var event streamlinev1.StreamStateChanged
-	require.NoError(t, proto.Unmarshal(messages[0].value, &event))
+	require.NoError(t, proto.Unmarshal(messages[0].Value, &event))
 	assert.Equal(t, streamID, event.GetStreamId())
 	assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_PROVISIONING, event.GetPreviousState())
 	assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_ACTIVE, event.GetNewState())
@@ -486,7 +451,7 @@ func TestService_StartStream_PublishesEvent(t *testing.T) {
 func TestService_StopStream_PublishesEvent(t *testing.T) {
 	store := newFakeStore()
 	pipeline := newFakePipeline()
-	pub := &spyPublisher{}
+	pub := &kafkatest.SpyPublisher{}
 
 	service := manager.NewService(manager.ServiceConfig{
 		Store:     store,
@@ -508,7 +473,7 @@ func TestService_StopStream_PublishesEvent(t *testing.T) {
 	streamID := startResponse.Msg.GetStream().GetId()
 
 	// Clear the start event.
-	pub.clear()
+	pub.Clear()
 
 	// Stop the stream.
 	_, err = service.StopStream(ctx, connect.NewRequest(&streamlinev1.StopStreamRequest{
@@ -516,12 +481,12 @@ func TestService_StopStream_PublishesEvent(t *testing.T) {
 	}))
 	require.NoError(t, err)
 
-	messages := pub.getMessages()
+	messages := pub.Calls()
 	require.Len(t, messages, 1, "should publish one StreamStateChanged event on stop")
-	assert.Equal(t, streamID, messages[0].key)
+	assert.Equal(t, streamID, messages[0].Key)
 
 	var event streamlinev1.StreamStateChanged
-	require.NoError(t, proto.Unmarshal(messages[0].value, &event))
+	require.NoError(t, proto.Unmarshal(messages[0].Value, &event))
 	assert.Equal(t, streamID, event.GetStreamId())
 	assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_ACTIVE, event.GetPreviousState())
 	assert.Equal(t, streamlinev1.StreamState_STREAM_STATE_STOPPED, event.GetNewState())

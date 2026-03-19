@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,13 @@ const (
 	// putObjectTimeout is the maximum time allowed for a single PutObject call.
 	// Prevents indefinite blocking if the object store is slow or unresponsive.
 	putObjectTimeout = 30 * time.Second
+
+	// defaultDedupTTL is the default time-to-live for dedup map entries.
+	// After this duration, entries are evicted so that segments from a completely
+	// new encoding session can be accepted. 10 minutes is chosen because live
+	// streams typically use 2-6 second segments, so 10 minutes covers ~100-300
+	// segments — well beyond any reasonable retry window.
+	defaultDedupTTL = 10 * time.Minute
 )
 
 // SegmentWrittenFunc is called after a segment is successfully written to the store.
@@ -39,6 +47,14 @@ type ReceiverConfig struct {
 	Store            segmentStore
 	Log              *zap.Logger
 	OnSegmentWritten SegmentWrittenFunc
+	// DedupTTL is the time-to-live for dedup map entries. After this duration,
+	// entries are evicted so segments from a new encoding session can be accepted.
+	// Zero defaults to defaultDedupTTL (10 minutes).
+	DedupTTL time.Duration
+
+	// evictionInterval overrides the cleanup ticker interval for testing.
+	// Zero defaults to DedupTTL / 2.
+	evictionInterval time.Duration
 }
 
 // Receiver implements the PackagerServiceHandler interface. It receives
@@ -47,16 +63,22 @@ type Receiver struct {
 	store            segmentStore
 	log              *zap.Logger
 	onSegmentWritten SegmentWrittenFunc
+	dedupTTL         time.Duration
 
 	// dedup tracks segments that have already been written to the store.
 	// Key format: "streamID/sequenceNumber" for regular segments,
-	// "streamID/init" for init segments (distinct from sequence-based keys).
-	dedup   map[string]struct{}
+	// "streamID/init.mp4" for init segments (distinct from sequence-based keys).
+	// Values are insertion timestamps for TTL-based eviction.
+	dedup   map[string]time.Time
 	dedupMu sync.Mutex
+
+	// stopChan signals the eviction goroutine to stop.
+	stopChan chan struct{}
 }
 
 // NewReceiver creates a new Receiver with the given configuration.
 // Store must not be nil. A nil Log defaults to a no-op logger.
+// The caller must call Stop() when done to stop the background eviction goroutine.
 func NewReceiver(cfg ReceiverConfig) *Receiver {
 	if cfg.Store == nil {
 		panic("packager.ReceiverConfig: Store must not be nil")
@@ -64,12 +86,67 @@ func NewReceiver(cfg ReceiverConfig) *Receiver {
 	if cfg.Log == nil {
 		cfg.Log = zap.NewNop()
 	}
-	return &Receiver{
+	if cfg.DedupTTL == 0 {
+		cfg.DedupTTL = defaultDedupTTL
+	}
+
+	evictionInterval := cfg.evictionInterval
+	if evictionInterval == 0 {
+		// Clean up at twice the TTL frequency to bound max staleness to TTL + interval.
+		evictionInterval = cfg.DedupTTL / 2
+	}
+
+	receiver := &Receiver{
 		store:            cfg.Store,
 		log:              cfg.Log.Named("receiver"),
 		onSegmentWritten: cfg.OnSegmentWritten,
-		dedup:            make(map[string]struct{}),
+		dedupTTL:         cfg.DedupTTL,
+		dedup:            make(map[string]time.Time),
+		stopChan:         make(chan struct{}),
 	}
+
+	go receiver.runEviction(evictionInterval)
+
+	return receiver
+}
+
+// Stop signals the eviction goroutine to stop. It is safe to call multiple
+// times but only the first call has any effect.
+func (receiver *Receiver) Stop() {
+	select {
+	case <-receiver.stopChan:
+		// Already stopped.
+	default:
+		close(receiver.stopChan)
+	}
+}
+
+// runEviction periodically scans the dedup map and removes entries older than
+// the configured TTL.
+func (receiver *Receiver) runEviction(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-receiver.stopChan:
+			return
+		case now := <-ticker.C:
+			receiver.evictExpired(now)
+		}
+	}
+}
+
+// evictExpired removes all dedup entries whose insertion time is older than
+// the configured TTL relative to the given current time.
+func (receiver *Receiver) evictExpired(now time.Time) {
+	receiver.dedupMu.Lock()
+	for key, insertedAt := range receiver.dedup {
+		if now.Sub(insertedAt) >= receiver.dedupTTL {
+			delete(receiver.dedup, key)
+		}
+	}
+	receiver.dedupMu.Unlock()
 }
 
 // ResetStream clears all dedup entries for the given stream, allowing
@@ -110,13 +187,13 @@ func (receiver *Receiver) PushSegment(ctx context.Context, stream *connect.Clien
 	sequenceNumber := metadata.GetSequenceNumber()
 	isInit := metadata.GetIsInitSegment()
 
-	// Init segments use a dedicated dedup key to avoid collisions with
-	// sequence-number-based keys (which use numeric suffixes).
+	// Init segments use a dedicated dedup key derived from initSegmentFilename
+	// to avoid collisions with sequence-number-based keys.
 	var dedupKey string
 	if isInit {
-		dedupKey = fmt.Sprintf("%s/init", streamID)
+		dedupKey = streamID + "/" + initSegmentFilename
 	} else {
-		dedupKey = fmt.Sprintf("%s/%d", streamID, sequenceNumber)
+		dedupKey = streamID + "/" + strconv.FormatInt(sequenceNumber, 10)
 	}
 
 	log = log.With(
@@ -131,7 +208,7 @@ func (receiver *Receiver) PushSegment(ctx context.Context, stream *connect.Clien
 	receiver.dedupMu.Lock()
 	_, duplicate := receiver.dedup[dedupKey]
 	if !duplicate {
-		receiver.dedup[dedupKey] = struct{}{}
+		receiver.dedup[dedupKey] = time.Now()
 	}
 	receiver.dedupMu.Unlock()
 
@@ -173,7 +250,7 @@ func (receiver *Receiver) PushSegment(ctx context.Context, stream *connect.Clien
 	} else {
 		segmentFilename = fmt.Sprintf(segmentFilenameFormat, sequenceNumber)
 	}
-	objectKey := fmt.Sprintf("%s/%s", streamID, segmentFilename)
+	objectKey := streamID + "/" + segmentFilename
 
 	putCtx, cancel := context.WithTimeout(ctx, putObjectTimeout)
 	defer cancel()
@@ -182,7 +259,9 @@ func (receiver *Receiver) PushSegment(ctx context.Context, stream *connect.Clien
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("put object %q: %w", objectKey, err))
 	}
 
-	if receiver.onSegmentWritten != nil {
+	// Init segments are referenced by EXT-X-MAP in the manifest header, not as
+	// EXTINF entries, and don't need SegmentAvailable events. Skip the callback.
+	if receiver.onSegmentWritten != nil && !isInit {
 		receiver.onSegmentWritten(streamID, SegmentInfo{
 			Filename:        segmentFilename,
 			SequenceNumber:  sequenceNumber,

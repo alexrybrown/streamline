@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,43 +16,15 @@ import (
 
 	streamlinev1 "github.com/alexrybrown/streamline/gen/go/streamline/v1"
 	"github.com/alexrybrown/streamline/gen/go/streamline/v1/streamlinev1connect"
+	"github.com/alexrybrown/streamline/internal/kafkatest"
 	"github.com/alexrybrown/streamline/internal/packager"
 )
-
-// publishCall records a single call to spyPublisher.Publish.
-type publishCall struct {
-	Key   string
-	Value []byte
-}
-
-// spyPublisher records Publish calls for test assertions.
-type spyPublisher struct {
-	mu    sync.Mutex
-	calls []publishCall
-}
-
-func (spy *spyPublisher) Publish(_ context.Context, key string, value []byte) error {
-	spy.mu.Lock()
-	defer spy.mu.Unlock()
-	spy.calls = append(spy.calls, publishCall{Key: key, Value: value})
-	return nil
-}
-
-func (spy *spyPublisher) Close() {}
-
-func (spy *spyPublisher) publishCalls() []publishCall {
-	spy.mu.Lock()
-	defer spy.mu.Unlock()
-	result := make([]publishCall, len(spy.calls))
-	copy(result, spy.calls)
-	return result
-}
 
 // testServiceEnv holds the components created for a service integration test.
 type testServiceEnv struct {
 	Client    streamlinev1connect.PackagerServiceClient
 	Service   *packager.Service
-	Spy       *spyPublisher
+	Spy       *kafkatest.SpyPublisher
 	Store     *fakeStore
 	OutputDir string
 	ServerURL string
@@ -64,7 +35,7 @@ type testServiceEnv struct {
 func newTestServiceEnv(t *testing.T) testServiceEnv {
 	t.Helper()
 	outputDir := t.TempDir()
-	spy := &spyPublisher{}
+	spy := &kafkatest.SpyPublisher{}
 	store := newFakeStore()
 
 	service := packager.NewService(packager.ServiceConfig{
@@ -124,7 +95,7 @@ func TestService_SegmentPipelineUpdatesManifestAndPublishesEvent(t *testing.T) {
 	}
 
 	// Verify Kafka SegmentAvailable event was published.
-	calls := env.Spy.publishCalls()
+	calls := env.Spy.Calls()
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 publish call, got %d", len(calls))
 	}
@@ -182,37 +153,13 @@ func TestService_SegmentAndManifestWrittenToStore(t *testing.T) {
 	}
 }
 
-// failingPublisher returns a configured error from Publish. It records calls
-// so tests can verify the method was actually invoked.
-type failingPublisher struct {
-	mu        sync.Mutex
-	calls     []publishCall
-	publishFn func(ctx context.Context, key string, value []byte) error
-}
-
-func newFailingPublisher(err error) *failingPublisher {
-	return &failingPublisher{
-		publishFn: func(_ context.Context, _ string, _ []byte) error {
+// newFailingPublisher returns a SpyPublisher whose Publish always returns err.
+func newFailingPublisher(err error) *kafkatest.SpyPublisher {
+	return &kafkatest.SpyPublisher{
+		PublishFunc: func(_ context.Context, _ string, _ []byte) error {
 			return err
 		},
 	}
-}
-
-func (publisher *failingPublisher) Publish(ctx context.Context, key string, value []byte) error {
-	publisher.mu.Lock()
-	publisher.calls = append(publisher.calls, publishCall{Key: key, Value: value})
-	publisher.mu.Unlock()
-	return publisher.publishFn(ctx, key, value)
-}
-
-func (publisher *failingPublisher) Close() {}
-
-func (publisher *failingPublisher) publishCalls() []publishCall {
-	publisher.mu.Lock()
-	defer publisher.mu.Unlock()
-	result := make([]publishCall, len(publisher.calls))
-	copy(result, publisher.calls)
-	return result
 }
 
 // failOnPlaylistStore is a fakeStore that succeeds for segment writes but
@@ -228,9 +175,9 @@ func (store *failOnPlaylistStore) PutObject(ctx context.Context, key string, dat
 	return store.fakeStore.PutObject(ctx, key, data, size)
 }
 
-func TestService_OnSegmentWritten_ManifestFailureSkipsPublish(t *testing.T) {
+func TestService_OnSegmentWritten_ManifestFailureStillPublishes(t *testing.T) {
 	outputDir := t.TempDir()
-	spy := &spyPublisher{}
+	spy := &kafkatest.SpyPublisher{}
 	store := &failOnPlaylistStore{fakeStore: newFakeStore()}
 
 	service := packager.NewService(packager.ServiceConfig{
@@ -251,12 +198,21 @@ func TestService_OnSegmentWritten_ManifestFailureSkipsPublish(t *testing.T) {
 
 	// Push a segment. The receiver writes to the store, then onSegmentWritten fires.
 	// The manifest generator tries to write the playlist but the store returns an error.
+	// Since manifest and publish run concurrently, publish still proceeds.
 	pushSegment(t, client, "stream-manifest-fail", 1, 6.0, []byte("segment"))
 
-	// Verify no Kafka event was published because manifest update failed.
-	calls := spy.publishCalls()
-	if len(calls) != 0 {
-		t.Errorf("expected 0 publish calls after manifest failure, got %d", len(calls))
+	// Verify Kafka event was still published despite manifest failure.
+	calls := spy.Calls()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 publish call despite manifest failure, got %d", len(calls))
+	}
+
+	var event streamlinev1.SegmentAvailable
+	if err := proto.Unmarshal(calls[0].Value, &event); err != nil {
+		t.Fatalf("unmarshal SegmentAvailable: %v", err)
+	}
+	if event.StreamId != "stream-manifest-fail" {
+		t.Errorf("expected StreamId %q, got %q", "stream-manifest-fail", event.StreamId)
 	}
 }
 
@@ -293,7 +249,7 @@ func TestService_OnSegmentWritten_PublishFailureStillWritesSegmentAndManifest(t 
 		t.Errorf("segment content mismatch:\n  got:  %q\n  want: %q", string(content), string(segmentData))
 	}
 
-	// Verify the manifest was still updated in the store (manifest write happens before publish).
+	// Verify the manifest was still updated in the store (manifest and publish run concurrently).
 	playlistRaw, ok := store.get("stream-pub-fail/stream.m3u8")
 	if !ok {
 		t.Fatal("playlist not found in store")
@@ -303,7 +259,7 @@ func TestService_OnSegmentWritten_PublishFailureStillWritesSegmentAndManifest(t 
 	}
 
 	// Verify Publish was called (even though it failed).
-	calls := publisher.publishCalls()
+	calls := publisher.Calls()
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 publish call, got %d", len(calls))
 	}
@@ -311,7 +267,7 @@ func TestService_OnSegmentWritten_PublishFailureStillWritesSegmentAndManifest(t 
 
 func TestService_WithCORS_PreflightReturnsHeaders(t *testing.T) {
 	outputDir := t.TempDir()
-	spy := &spyPublisher{}
+	spy := &kafkatest.SpyPublisher{}
 
 	allowedOrigin := "http://localhost:3000"
 	service := packager.NewService(packager.ServiceConfig{
@@ -369,7 +325,7 @@ func TestService_WithCORS_PreflightReturnsHeaders(t *testing.T) {
 
 func TestNewService_NilLogDefaultsToNop(t *testing.T) {
 	outputDir := t.TempDir()
-	spy := &spyPublisher{}
+	spy := &kafkatest.SpyPublisher{}
 
 	// NewService with nil Log should not panic and should work normally.
 	service := packager.NewService(packager.ServiceConfig{
@@ -391,7 +347,7 @@ func TestNewService_NilLogDefaultsToNop(t *testing.T) {
 	segmentData := []byte("nil log test")
 	pushSegment(t, client, "stream-nil-log", 1, 6.0, segmentData)
 
-	calls := spy.publishCalls()
+	calls := spy.Calls()
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 publish call, got %d", len(calls))
 	}
@@ -399,7 +355,7 @@ func TestNewService_NilLogDefaultsToNop(t *testing.T) {
 
 func TestService_Run_GracefulShutdown(t *testing.T) {
 	outputDir := t.TempDir()
-	spy := &spyPublisher{}
+	spy := &kafkatest.SpyPublisher{}
 
 	service := packager.NewService(packager.ServiceConfig{
 		OutputDir:      outputDir,
@@ -435,7 +391,7 @@ func TestService_Run_GracefulShutdown(t *testing.T) {
 
 func TestService_Run_ServerErrorReturned(t *testing.T) {
 	outputDir := t.TempDir()
-	spy := &spyPublisher{}
+	spy := &kafkatest.SpyPublisher{}
 
 	service := packager.NewService(packager.ServiceConfig{
 		OutputDir:      outputDir,
@@ -481,6 +437,150 @@ func TestService_Run_ServerErrorReturned(t *testing.T) {
 	}
 }
 
+func TestService_HLSProxy(t *testing.T) {
+	env := newTestServiceEnv(t)
+
+	// Pre-populate the store with test objects.
+	manifestContent := []byte("#EXTM3U\n#EXT-X-VERSION:3\n")
+	initContent := []byte("fake init segment mp4 data")
+	mediaContent := []byte("fake media segment m4s data")
+
+	env.Store.put("stream-1/stream.m3u8", manifestContent)
+	env.Store.put("stream-1/init.mp4", initContent)
+	env.Store.put("stream-1/segment_00001.m4s", mediaContent)
+
+	tests := []struct {
+		name                 string
+		path                 string
+		expectedStatus       int
+		expectedContentType  string
+		expectedCacheControl string
+		expectedBody         string
+	}{
+		{
+			name:                 "manifest served with correct headers",
+			path:                 "/hls/stream-1/stream.m3u8",
+			expectedStatus:       http.StatusOK,
+			expectedContentType:  "application/vnd.apple.mpegurl",
+			expectedCacheControl: "no-cache, no-store",
+			expectedBody:         string(manifestContent),
+		},
+		{
+			name:                 "init segment served with correct headers",
+			path:                 "/hls/stream-1/init.mp4",
+			expectedStatus:       http.StatusOK,
+			expectedContentType:  "video/mp4",
+			expectedCacheControl: "max-age=86400",
+			expectedBody:         string(initContent),
+		},
+		{
+			name:                 "media segment served with correct headers",
+			path:                 "/hls/stream-1/segment_00001.m4s",
+			expectedStatus:       http.StatusOK,
+			expectedContentType:  "video/iso.segment",
+			expectedCacheControl: "max-age=3600",
+			expectedBody:         string(mediaContent),
+		},
+		{
+			name:           "nonexistent object returns 404",
+			path:           "/hls/stream-1/missing.m4s",
+			expectedStatus: http.StatusNotFound,
+		},
+		{
+			name:           "malformed path missing filename returns 400",
+			path:           "/hls/stream-1/",
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "malformed path missing stream ID and filename returns 400",
+			path:           "/hls/",
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "unsupported file extension returns 400",
+			path:           "/hls/stream-1/file.txt",
+			expectedStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			response, err := http.Get(env.ServerURL + testCase.path)
+			if err != nil {
+				t.Fatalf("GET %s: %v", testCase.path, err)
+			}
+			defer func() { _ = response.Body.Close() }()
+
+			if response.StatusCode != testCase.expectedStatus {
+				t.Errorf("status: got %d, want %d", response.StatusCode, testCase.expectedStatus)
+			}
+
+			if testCase.expectedContentType != "" {
+				contentType := response.Header.Get("Content-Type")
+				if contentType != testCase.expectedContentType {
+					t.Errorf("Content-Type: got %q, want %q", contentType, testCase.expectedContentType)
+				}
+			}
+
+			if testCase.expectedCacheControl != "" {
+				cacheControl := response.Header.Get("Cache-Control")
+				if cacheControl != testCase.expectedCacheControl {
+					t.Errorf("Cache-Control: got %q, want %q", cacheControl, testCase.expectedCacheControl)
+				}
+			}
+
+			if testCase.expectedBody != "" {
+				body, readErr := io.ReadAll(response.Body)
+				if readErr != nil {
+					t.Fatalf("read body: %v", readErr)
+				}
+				if string(body) != testCase.expectedBody {
+					t.Errorf("body: got %q, want %q", string(body), testCase.expectedBody)
+				}
+			}
+		})
+	}
+}
+
+// timeoutStore wraps fakeStore but returns context.DeadlineExceeded from GetObject.
+type timeoutStore struct {
+	*fakeStore
+}
+
+func (store *timeoutStore) GetObject(_ context.Context, _ string) (io.ReadCloser, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestService_HLSProxy_StoreTimeout(t *testing.T) {
+	outputDir := t.TempDir()
+	spy := &kafkatest.SpyPublisher{}
+	store := &timeoutStore{fakeStore: newFakeStore()}
+
+	service := packager.NewService(packager.ServiceConfig{
+		OutputDir:      outputDir,
+		Store:          store,
+		TargetDuration: 6,
+		WindowSize:     5,
+		Log:            zap.NewNop(),
+		Publisher:      spy,
+	})
+	t.Cleanup(service.Close)
+
+	server := httptest.NewUnstartedServer(service.Handler())
+	server.Start()
+	t.Cleanup(server.Close)
+
+	response, err := http.Get(server.URL + "/hls/stream-1/segment_00001.m4s")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	if response.StatusCode != http.StatusBadGateway {
+		t.Errorf("status: got %d, want %d", response.StatusCode, http.StatusBadGateway)
+	}
+}
+
 func TestNewService_PanicsOnInvalidConfig(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -494,7 +594,7 @@ func TestNewService_PanicsOnInvalidConfig(t *testing.T) {
 				Store:          newFakeStore(),
 				TargetDuration: 6,
 				WindowSize:     5,
-				Publisher:      &spyPublisher{},
+				Publisher:      &kafkatest.SpyPublisher{},
 			},
 			expectedMessage: "packager.ServiceConfig: OutputDir must not be empty",
 		},
@@ -505,7 +605,7 @@ func TestNewService_PanicsOnInvalidConfig(t *testing.T) {
 				Store:          nil,
 				TargetDuration: 6,
 				WindowSize:     5,
-				Publisher:      &spyPublisher{},
+				Publisher:      &kafkatest.SpyPublisher{},
 			},
 			expectedMessage: "packager.ServiceConfig: Store must not be nil",
 		},
@@ -527,7 +627,7 @@ func TestNewService_PanicsOnInvalidConfig(t *testing.T) {
 				Store:          newFakeStore(),
 				TargetDuration: 0,
 				WindowSize:     5,
-				Publisher:      &spyPublisher{},
+				Publisher:      &kafkatest.SpyPublisher{},
 			},
 			expectedMessage: "packager.ServiceConfig: TargetDuration must be positive",
 		},
@@ -538,7 +638,7 @@ func TestNewService_PanicsOnInvalidConfig(t *testing.T) {
 				Store:          newFakeStore(),
 				TargetDuration: 6,
 				WindowSize:     0,
-				Publisher:      &spyPublisher{},
+				Publisher:      &kafkatest.SpyPublisher{},
 			},
 			expectedMessage: "packager.ServiceConfig: WindowSize must be positive",
 		},

@@ -43,6 +43,7 @@ func TestReceiver_ResetStream(t *testing.T) {
 					callCount++
 				},
 			})
+			t.Cleanup(receiver.Stop)
 			client := newClientForReceiver(t, receiver)
 
 			// Push segment 0 for both streams.

@@ -3,7 +3,6 @@ package encoder
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,44 +13,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	streamlinev1 "github.com/alexrybrown/streamline/gen/go/streamline/v1"
+	"github.com/alexrybrown/streamline/internal/kafkatest"
 )
-
-// spyPublisher records Publish calls and optionally returns a custom error.
-type spyPublisher struct {
-	mu          sync.Mutex
-	publishFunc func(ctx context.Context, key string, value []byte) error
-	calls       []publishCall
-	closed      bool
-}
-
-type publishCall struct {
-	key   string
-	value []byte
-}
-
-func (s *spyPublisher) Publish(ctx context.Context, key string, value []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls = append(s.calls, publishCall{key: key, value: value})
-	if s.publishFunc != nil {
-		return s.publishFunc(ctx, key, value)
-	}
-	return nil
-}
-
-func (s *spyPublisher) Close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
-}
-
-func (s *spyPublisher) getCalls() []publishCall {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]publishCall, len(s.calls))
-	copy(out, s.calls)
-	return out
-}
 
 // noopFactory is used in tests that don't exercise FFmpeg.
 func noopFactory(_ FFmpegConfig) (FFmpegRunner, error) {
@@ -63,8 +26,8 @@ func TestEmitHeartbeats_PublishError_LogsWarning(t *testing.T) {
 
 	core, logs := observer.New(zap.WarnLevel)
 
-	spy := &spyPublisher{
-		publishFunc: func(_ context.Context, _ string, _ []byte) error {
+	spy := &kafkatest.SpyPublisher{
+		PublishFunc: func(_ context.Context, _ string, _ []byte) error {
 			return errors.New("broker down")
 		},
 	}
@@ -77,7 +40,7 @@ func TestEmitHeartbeats_PublishError_LogsWarning(t *testing.T) {
 			Log:               zap.New(core),
 		},
 		spy,
-		&spyPublisher{},
+		&kafkatest.SpyPublisher{},
 		noopFactory,
 	)
 
@@ -95,7 +58,7 @@ func TestEmitHeartbeats_PublishError_LogsWarning(t *testing.T) {
 func TestEmitHeartbeats_PublishSuccess_CorrectPayload(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	spy := &spyPublisher{}
+	spy := &kafkatest.SpyPublisher{}
 
 	worker := NewTestWorker(
 		WorkerConfig{
@@ -105,7 +68,7 @@ func TestEmitHeartbeats_PublishSuccess_CorrectPayload(t *testing.T) {
 			Log:               zap.NewNop(),
 		},
 		spy,
-		&spyPublisher{},
+		&kafkatest.SpyPublisher{},
 		noopFactory,
 	)
 
@@ -114,18 +77,18 @@ func TestEmitHeartbeats_PublishSuccess_CorrectPayload(t *testing.T) {
 
 	worker.emitHeartbeats(ctx)
 
-	calls := spy.getCalls()
+	calls := spy.Calls()
 	if len(calls) == 0 {
 		t.Fatal("expected at least one publish call")
 	}
 
 	firstCall := calls[0]
-	if firstCall.key != "s-payload" {
-		t.Errorf("expected key %q, got %q", "s-payload", firstCall.key)
+	if firstCall.Key != "s-payload" {
+		t.Errorf("expected key %q, got %q", "s-payload", firstCall.Key)
 	}
 
 	var heartbeat streamlinev1.Heartbeat
-	if err := proto.Unmarshal(firstCall.value, &heartbeat); err != nil {
+	if err := proto.Unmarshal(firstCall.Value, &heartbeat); err != nil {
 		t.Fatalf("failed to unmarshal heartbeat payload: %v", err)
 	}
 
@@ -146,8 +109,8 @@ func TestEmitHeartbeats_PublishSuccess_CorrectPayload(t *testing.T) {
 func TestPublishSegment_Error_LogsWarning(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 
-	spy := &spyPublisher{
-		publishFunc: func(_ context.Context, _ string, _ []byte) error {
+	spy := &kafkatest.SpyPublisher{
+		PublishFunc: func(_ context.Context, _ string, _ []byte) error {
 			return errors.New("broker down")
 		},
 	}
@@ -158,7 +121,7 @@ func TestPublishSegment_Error_LogsWarning(t *testing.T) {
 			StreamID: "s-err",
 			Log:      zap.New(core),
 		},
-		&spyPublisher{},
+		&kafkatest.SpyPublisher{},
 		spy,
 		noopFactory,
 	)
@@ -180,7 +143,7 @@ func TestPublishSegment_Error_LogsWarning(t *testing.T) {
 func TestPublishSegment_Success_LogsInfo(t *testing.T) {
 	core, logs := observer.New(zap.InfoLevel)
 
-	spy := &spyPublisher{}
+	spy := &kafkatest.SpyPublisher{}
 
 	worker := NewTestWorker(
 		WorkerConfig{
@@ -188,7 +151,7 @@ func TestPublishSegment_Success_LogsInfo(t *testing.T) {
 			StreamID: "s-info",
 			Log:      zap.New(core),
 		},
-		&spyPublisher{},
+		&kafkatest.SpyPublisher{},
 		spy,
 		noopFactory,
 	)
@@ -226,7 +189,7 @@ func TestPublishSegment_Success_LogsInfo(t *testing.T) {
 }
 
 func TestPublishSegment_CorrectPayload(t *testing.T) {
-	spy := &spyPublisher{}
+	spy := &kafkatest.SpyPublisher{}
 
 	worker := NewTestWorker(
 		WorkerConfig{
@@ -234,7 +197,7 @@ func TestPublishSegment_CorrectPayload(t *testing.T) {
 			StreamID: "s-pay",
 			Log:      zap.NewNop(),
 		},
-		&spyPublisher{},
+		&kafkatest.SpyPublisher{},
 		spy,
 		noopFactory,
 	)
@@ -247,18 +210,18 @@ func TestPublishSegment_CorrectPayload(t *testing.T) {
 
 	worker.publishSegment(context.Background(), segment)
 
-	calls := spy.getCalls()
+	calls := spy.Calls()
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 publish call, got %d", len(calls))
 	}
 
 	call := calls[0]
-	if call.key != "s-pay" {
-		t.Errorf("expected key %q, got %q", "s-pay", call.key)
+	if call.Key != "s-pay" {
+		t.Errorf("expected key %q, got %q", "s-pay", call.Key)
 	}
 
 	var event streamlinev1.SegmentProduced
-	if err := proto.Unmarshal(call.value, &event); err != nil {
+	if err := proto.Unmarshal(call.Value, &event); err != nil {
 		t.Fatalf("failed to unmarshal segment payload: %v", err)
 	}
 

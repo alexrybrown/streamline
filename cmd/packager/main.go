@@ -14,6 +14,7 @@ import (
 	"github.com/alexrybrown/streamline/internal/kafka"
 	"github.com/alexrybrown/streamline/internal/logging"
 	"github.com/alexrybrown/streamline/internal/packager"
+	"github.com/alexrybrown/streamline/internal/storage"
 )
 
 const (
@@ -36,6 +37,26 @@ const (
 	// resetConsumerGroupID is the Kafka consumer group for the packager reset consumer.
 	// Ensures all packager instances share offset tracking for state-change events.
 	resetConsumerGroupID = "packager-reset"
+
+	// defaultMinIOEndpoint is the default MinIO API address for local development.
+	// Matches the docker-compose port mapping for MinIO.
+	defaultMinIOEndpoint = "localhost:9000"
+
+	// defaultMinIOAccessKey is the default MinIO access key for local development.
+	// Matches the default MinIO root user credentials.
+	defaultMinIOAccessKey = "minioadmin"
+
+	// defaultMinIOSecretKey is the default MinIO secret key for local development.
+	// Matches the default MinIO root user credentials.
+	defaultMinIOSecretKey = "minioadmin"
+
+	// defaultMinIOBucket is the default bucket name for segment storage.
+	// Named after the primary object type stored.
+	defaultMinIOBucket = "segments"
+
+	// defaultMinIOUseSSL controls whether TLS is used for MinIO connections.
+	// Disabled by default for local development without certificate setup.
+	defaultMinIOUseSSL = false
 )
 
 func main() {
@@ -58,6 +79,30 @@ func main() {
 		log.Fatal("failed to create kafka producer", zap.Error(err))
 	}
 
+	minioEndpoint := envOrDefault("MINIO_ENDPOINT", defaultMinIOEndpoint)
+	minioAccessKey := envOrDefault("MINIO_ACCESS_KEY", defaultMinIOAccessKey)
+	minioSecretKey := envOrDefault("MINIO_SECRET_KEY", defaultMinIOSecretKey)
+	minioBucket := envOrDefault("MINIO_BUCKET", defaultMinIOBucket)
+	minioUseSSL := envOrDefaultBool(log, "MINIO_USE_SSL", defaultMinIOUseSSL)
+
+	store, err := storage.NewS3Store(storage.S3Config{
+		Endpoint:        minioEndpoint,
+		AccessKeyID:     minioAccessKey,
+		SecretAccessKey: minioSecretKey,
+		Bucket:          minioBucket,
+		UseSSL:          minioUseSSL,
+		Log:             log,
+	})
+	if err != nil {
+		log.Fatal("failed to create S3 store", zap.Error(err))
+	}
+
+	log.Info("connected to MinIO",
+		zap.String("endpoint", minioEndpoint),
+		zap.String("bucket", minioBucket),
+		zap.Bool("use_ssl", minioUseSSL),
+	)
+
 	var allowedOrigins []string
 	if origins := os.Getenv("ALLOWED_ORIGINS"); origins != "" {
 		allowedOrigins = strings.Split(origins, ",")
@@ -70,6 +115,7 @@ func main() {
 		Log:            log,
 		Publisher:      producer,
 		AllowedOrigins: allowedOrigins,
+		Store:          store,
 	})
 	defer service.Close()
 
@@ -124,6 +170,23 @@ func envOrDefault(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func envOrDefaultBool(log *zap.Logger, key string, fallback bool) bool {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		log.Warn("invalid boolean env var, using default",
+			zap.String("key", key),
+			zap.String("value", value),
+			zap.Bool("default", fallback),
+		)
+		return fallback
+	}
+	return parsed
 }
 
 func envOrDefaultInt(log *zap.Logger, key string, fallback int) int {

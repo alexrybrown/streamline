@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 
 	"go.uber.org/zap"
@@ -84,6 +83,9 @@ func (generator *ManifestGenerator) AddSegment(ctx context.Context, streamID str
 		zap.Int64("sequenceNumber", segment.SequenceNumber),
 	)
 
+	// Hold the lock through the store write to prevent concurrent AddSegment
+	// calls from writing a stale playlist snapshot. The lock duration includes
+	// a network round-trip, but manifest writes are small (~300 bytes) and fast.
 	generator.mu.Lock()
 	defer generator.mu.Unlock()
 
@@ -99,7 +101,7 @@ func (generator *ManifestGenerator) AddSegment(ctx context.Context, streamID str
 		zap.Int("windowSegments", len(window)),
 	)
 
-	return generator.writePlaylist(ctx, streamID)
+	return generator.writePlaylist(ctx, streamID, window)
 }
 
 // ResetStream clears the segment window for the given stream, so the next
@@ -116,31 +118,28 @@ func (generator *ManifestGenerator) ResetStream(streamID string) {
 	)
 }
 
-// writePlaylist builds the M3U8 playlist string and writes it to object storage.
-// Caller must hold generator.mu.
-func (generator *ManifestGenerator) writePlaylist(ctx context.Context, streamID string) error {
-	segments := generator.segments[streamID]
+// writePlaylist builds the M3U8 playlist and writes it to object storage.
+// Called outside the mutex with a snapshot of the current segment window.
+func (generator *ManifestGenerator) writePlaylist(ctx context.Context, streamID string, segments []SegmentInfo) error {
 	if len(segments) == 0 {
 		return nil
 	}
 
-	var builder strings.Builder
-	fmt.Fprintf(&builder, "#EXTM3U\n")
-	fmt.Fprintf(&builder, "#EXT-X-VERSION:%d\n", hlsVersion)
-	fmt.Fprintf(&builder, "#EXT-X-TARGETDURATION:%d\n", generator.targetDuration)
-	fmt.Fprintf(&builder, "#EXT-X-MEDIA-SEQUENCE:%d\n", segments[0].SequenceNumber)
-	fmt.Fprintf(&builder, "#EXT-X-MAP:URI=%q\n", initSegmentFilename)
-	fmt.Fprintf(&builder, "\n")
+	var buffer bytes.Buffer
+	fmt.Fprintf(&buffer, "#EXTM3U\n")
+	fmt.Fprintf(&buffer, "#EXT-X-VERSION:%d\n", hlsVersion)
+	fmt.Fprintf(&buffer, "#EXT-X-TARGETDURATION:%d\n", generator.targetDuration)
+	fmt.Fprintf(&buffer, "#EXT-X-MEDIA-SEQUENCE:%d\n", segments[0].SequenceNumber)
+	fmt.Fprintf(&buffer, "#EXT-X-MAP:URI=%q\n", initSegmentFilename)
+	fmt.Fprintf(&buffer, "\n")
 
 	for _, segment := range segments {
-		fmt.Fprintf(&builder, "#EXTINF:%.3f,\n%s\n", segment.DurationSeconds, segment.Filename)
+		fmt.Fprintf(&buffer, "#EXTINF:%.3f,\n%s\n", segment.DurationSeconds, segment.Filename)
 	}
 
-	content := builder.String()
 	key := streamID + "/" + playlistFilename
-	data := bytes.NewReader([]byte(content))
 
-	if err := generator.store.PutObject(ctx, key, data, int64(len(content))); err != nil {
+	if err := generator.store.PutObject(ctx, key, &buffer, int64(buffer.Len())); err != nil {
 		return fmt.Errorf("write playlist to store: %w", err)
 	}
 
